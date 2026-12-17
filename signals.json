@@ -1,0 +1,59 @@
+{
+  "Midcap 100 / Smallcap 100": {
+    "buy_mode": "All conditions (AND)",
+    "buy": [
+      {
+        "Column": "RSI",
+        "Operator": "<",
+        "Value": 43.0,
+        "Or column": null
+      },
+      {
+        "Column": "Ratio - Lower channel",
+        "Operator": "<",
+        "Value": 2.0,
+        "Or column": null
+      }
+    ],
+    "avoid_mode": "Any condition (OR)",
+    "avoid": []
+  },
+  "Nifty 100 / Nifty Midcap 100": {
+    "buy_mode": "All conditions (AND)",
+    "buy": [
+      {
+        "Column": "RSI",
+        "Operator": "<",
+        "Value": 35.0,
+        "Or column": null
+      },
+      {
+        "Column": "Ratio - Lower channel",
+        "Operator": "<",
+        "Value": 2.0,
+        "Or column": null
+      }
+    ],
+    "avoid_mode": "Any condition (OR)",
+    "avoid": []
+  },
+  "Nifty100 / Nifty Smallcap100": {
+    "buy_mode": "All conditions (AND)",
+    "buy": [
+      {
+        "Column": "RSI",
+        "Operator": "<",
+        "Value": 43.0,
+        "Or column": null
+      },
+      {
+        "Column": "Ratio - Lower channel",
+        "Operator": "<",
+        "Value": 2.0,
+        "Or column": null
+      }
+    ],
+    "avoid_mode": "Any condition (OR)",
+    "avoid": []
+  }
+}

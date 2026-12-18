@@ -1,6 +1,7 @@
 """Run with: streamlit run app.py"""
 import streamlit as st
 
+import dashboard
 import index_data
 import midcap_smallcap
 import nifty_midcap
@@ -12,6 +13,7 @@ order = st.radio("Date order", ["Oldest first", "Newest first"], horizontal=True
 oldest_first = order == "Oldest first"
 
 PAGES = {
+    "Signal Dashboard": dashboard,
     "Midcap / Smallcap": midcap_smallcap,
     "Nifty / Nifty Midcap": nifty_midcap,
     "Nifty / Nifty Smallcap": nifty_smallcap,

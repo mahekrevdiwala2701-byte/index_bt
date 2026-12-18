@@ -15,8 +15,6 @@ codeFontSize = "13px"
 headingFontSizes = ["28px", "22px", "18px", "16px", "14px", "12px"]
 headingFontWeights = [700, 600, 600, 600, 500, 500]
 linkUnderline = false
-paddingTop = "0.5rem"
-paddingBottom = "3rem"
 
 [theme.light]
 primaryColor = "#1D4ED8"
@@ -103,8 +101,6 @@ dataframeHeaderBackgroundColor = "#1E293B"
 dataframeHeaderTextColor = "#F8FAFC"
 
 [theme.sidebar]
-paddingTop = "0.5rem"
-paddingBottom = "1.5rem"
 
 [theme.light.sidebar]
 backgroundColor = "#FFFFFF"

@@ -1,9 +1,8 @@
 """Shared helpers used by every tab."""
 import io
-import json
-import operator
 from pathlib import Path
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import requests
@@ -22,20 +21,13 @@ CSV_FILES = {
     SMALLCAP_GID: DATA_DIR / "nifty_smallcap100_weekly.csv",
 }
 
-# Starting rules. Change them on screen; "Save rules" stores them in signals.json
-DEFAULT_RULES = {
-    "buy": [
-        {"Column": "RSI", "Operator": "<", "Value": 50.5, "Or column": None},
-    ],
-    "buy_mode": "All conditions (AND)",
-    "avoid": [],
-    "avoid_mode": "Any condition (OR)",
+# Fixed buy rules. Buy only when BOTH are true:
+#   RSI < rsi   and   (Ratio - Lower channel) < diff
+BUY_RULES = {
+    "Midcap 100 / Smallcap 100": {"rsi": 50, "diff": 5},
+    "Nifty 100 / Nifty Midcap 100": {"rsi": 45, "diff": 2},
+    "Nifty100 / Nifty Smallcap100": {"rsi": 43, "diff": 2},
 }
-RULES_FILE = Path(__file__).resolve().parent / "signals.json"
-OPERATORS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
-MODES = ["All conditions (AND)", "Any condition (OR)"]
-RULE_COLUMNS = ["Ratio", "RSI", "Moving average", "Residual",
-                "Regression line", "Upper channel", "Lower channel", "Ratio - Lower channel"]
 WEEKS_1Y = 52          # 1 year of weekly rows
 
 NAMES = {LARGECAP_GID: "LargeCap", MIDCAP_GID: "MidCap", SMALLCAP_GID: "SmallCap"}
@@ -130,86 +122,38 @@ def fit_line(y: pd.Series):
     return x, float(slope), float(intercept)
 
 
-def match_rules(df: pd.DataFrame, rules: list, mode: str):
-    """True/False for each row, or None when there is no complete condition."""
-    masks = []
-    for rule in rules:
-        column, op = rule.get("Column"), rule.get("Operator")
-        other, value = rule.get("Or column"), rule.get("Value")
-        if column not in df or op not in OPERATORS:
-            continue
-        if other in df:
-            right = df[other]
-        elif pd.isna(other) and pd.notna(value):
-            right = float(value)
-        else:
-            continue
-        masks.append(OPERATORS[op](df[column], right).to_numpy())
-    if not masks:
-        return None
-    combine = np.logical_and if mode == MODES[0] else np.logical_or
-    return combine.reduce(masks)
+def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
+    rule = BUY_RULES[title]
+    buy = (df["RSI"] < rule["rsi"]) & (df["Ratio - Lower channel"] < rule["diff"])
+    return np.where(buy, "buy", "avoid")
 
 
-def make_signal(df: pd.DataFrame, rules: dict) -> np.ndarray:
-    """Avoid wins over buy. With no avoid conditions, everything not buy is avoid."""
-    buy = match_rules(df, rules["buy"], rules["buy_mode"])
-    avoid = match_rules(df, rules["avoid"], rules["avoid_mode"])
-    signal = np.full(len(df), "avoid" if avoid is None else "neutral", dtype=object)
-    if buy is not None:
-        signal[buy] = "buy"
-    if avoid is not None:
-        signal[avoid] = "avoid"
-    return signal
+def show_chart(df: pd.DataFrame, title: str) -> None:
+    """Ratio with regression line and channel. Green triangles are buy weeks."""
+    names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
+    lines = df.melt("Date", names, var_name="Line", value_name="Value")
+    y_axis = alt.Y("Value:Q", title=title, scale=alt.Scale(zero=False))
 
-
-def read_rules() -> dict:
-    try:
-        return json.loads(RULES_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
-def edit_rules(title: str) -> dict:
-    """Buy / avoid rule editor for one ratio tab."""
-    base_key = f"{title}_base"
-    if base_key not in st.session_state:  # loaded once, so edits are not reset
-        base = {**DEFAULT_RULES, **read_rules().get(title, {})}
-        for side in ("buy", "avoid"):  # drop saved rules that use removed columns
-            base[side] = [r for r in base[side]
-                          if r.get("Column") in RULE_COLUMNS
-                          and r.get("Or column") in [None, *RULE_COLUMNS]]
-        st.session_state[base_key] = base
-    base = st.session_state[base_key]
-
-    rules = {}
-    with st.expander("Signal conditions", expanded=False):
-        for side, col in zip(("buy", "avoid"), st.columns(2)):
-            with col:
-                st.markdown(f"**{side.title()} when**")
-                rules[f"{side}_mode"] = st.radio(
-                    "Match", MODES, index=MODES.index(base[f"{side}_mode"]),
-                    horizontal=True, key=f"{title}_{side}_mode")
-                table = pd.DataFrame(base[side], columns=["Column", "Operator", "Value", "Or column"])
-                table["Value"] = table["Value"].astype(float)
-                edited = st.data_editor(
-                    table, num_rows="dynamic", hide_index=True, use_container_width=True,
-                    key=f"{title}_{side}",
-                    column_config={
-                        "Column": st.column_config.SelectboxColumn(options=RULE_COLUMNS),
-                        "Operator": st.column_config.SelectboxColumn(options=list(OPERATORS)),
-                        "Value": st.column_config.NumberColumn(format="%.4f"),
-                        "Or column": st.column_config.SelectboxColumn(
-                            options=RULE_COLUMNS, help="Compare with a column instead of a number"),
-                    })
-                rules[side] = [{k: (None if pd.isna(v) else v) for k, v in row.items()}
-                               for row in edited.to_dict("records")]
-        if st.button("Save rules", key=f"{title}_save"):
-            saved = read_rules()
-            saved[title] = rules
-            RULES_FILE.write_text(json.dumps(saved, indent=2), encoding="utf-8")
-            st.success("Saved")
-    return rules
+    line_chart = alt.Chart(lines).mark_line().encode(
+        x=alt.X("Date:T", title=None),
+        y=y_axis,
+        color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=names,
+                                        range=["#3b82f6", "#ef4444", "#9ca3af", "#9ca3af"])),
+    )
+    buys = df[df["Signal"] == "buy"].rename(columns={"Ratio": "Value"})
+    markers = alt.Chart(buys).mark_point(
+        shape="triangle-up", size=90, filled=True, color="#16a34a", opacity=1
+    ).encode(
+        x="Date:T",
+        y=y_axis,
+        tooltip=[alt.Tooltip("Date:T", title="Buy week", format="%d/%m/%Y"),
+                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
+                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("Ratio - Lower channel:Q", title="Diff", format=".2f")],
+    )
+    st.altair_chart((line_chart + markers).properties(height=450).interactive(),
+                    use_container_width=True)
 
 
 def build_ratio(top_gid: int, bottom_gid: int) -> pd.DataFrame:
@@ -240,8 +184,6 @@ def build_ratio(top_gid: int, bottom_gid: int) -> pd.DataFrame:
     df["Upper channel"] = df["Regression line"] + CHANNEL_WIDTH * sd
     df["Lower channel"] = df["Regression line"] - CHANNEL_WIDTH * sd
     df["Ratio - Lower channel"] = df["Ratio"] - df["Lower channel"]
-    df["Signal"] = make_signal(df, DEFAULT_RULES)
-
     # 1-year returns on the ratio, in %
     df["1Y forward ret %"] = (df["Ratio"].shift(-WEEKS_1Y) / df["Ratio"] - 1) * 100
     df["2Y forward ret %"] = (df["Ratio"].shift(-2 * WEEKS_1Y) / df["Ratio"] - 1) * 100
@@ -259,9 +201,13 @@ def show_ratio_tab(title: str, top_gid: int, bottom_gid: int, oldest_first: bool
     st.caption(f"Fitted on {len(df)} weeks, {df['Date'].min():%d/%m/%Y} to "
                f"{df['Date'].max():%d/%m/%Y}  |  Slope {df['Slope'].iloc[0]:.10f}  |  "
                f"Intercept {df['Intercept'].iloc[0]:.7f}")
-    df["Signal"] = make_signal(df, edit_rules(title))
+    df["Signal"] = make_signal(df, title)
     latest = df.iloc[-1]
     st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
+    rule = BUY_RULES[title]
+    st.caption(f"Buy when RSI < {rule['rsi']} and Ratio - Lower channel < {rule['diff']}. "
+               f"Green triangle = buy week.")
+    show_chart(df, title)
 
     num = st.column_config.NumberColumn
     st.dataframe(

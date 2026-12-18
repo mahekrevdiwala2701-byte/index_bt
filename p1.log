@@ -15,3 +15,12 @@ Traceback (most recent call last):
     first = date.fromisoformat(old[-1]["date"]) if old else START
             ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
 ValueError: Invalid isoformat string: '14-12-2026'
+Login OK
+Traceback (most recent call last):
+  File "C:\Users\Mahek Revdiwala\OneDrive\Desktop\Arham\Index_bt\p1.py", line 181, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\Mahek Revdiwala\OneDrive\Desktop\Arham\Index_bt\p1.py", line 162, in main
+    first = date.fromisoformat(old[-1]["date"]) if old else START
+            ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+ValueError: Invalid isoformat string: '14-12-2026'

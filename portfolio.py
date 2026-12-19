@@ -1,0 +1,478 @@
+"""Portfolio tab: what if you had invested using the Signal Dashboard weights (40/30/20/10)?
+
+The portfolio is long-only and always fully invested. On every rebalance date it reads the
+6 ratio signals, ranks Nifty / Midcap / Smallcap / Gold by votes, and buys the rank weights
+from dashboard.py (RANK_WEIGHTS). Weekly closes are used, so everything happens on weekly bars.
+
+Nifty TRI (total return index, dividends reinvested) is added as a benchmark only. It is not
+one of the 4 assets the portfolio can hold.
+"""
+
+from datetime import date
+
+import altair as alt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from common import GOLD_GID, LARGECAP_GID, MIDCAP_GID, SMALLCAP_GID, load_index
+from dashboard import (INDICES, RANK_WEIGHTS, RATIOS, SIGNAL_COLS, build_signal_data,
+                       colour, rank_weights, scores, signal_colour, signals_for, weights)
+
+ASSET_GIDS = {"Nifty": LARGECAP_GID, "Midcap": MIDCAP_GID,
+              "Smallcap": SMALLCAP_GID, "Gold": GOLD_GID}
+
+# Nifty 500 TRI lives in its own Google Sheet: no header row, column A = date (01-Jan-08),
+# column B = index value. The sheet must be shared as "Anyone with the link can view".
+TRI_SHEET_ID = "1hxPdEWbwydg7pj9bWj3-9qC_oukSCBEmwVo2qvbAF3I"
+TRI_GID = 0
+TRI_URL = (f"https://docs.google.com/spreadsheets/d/{TRI_SHEET_ID}/export"
+           f"?format=csv&gid={TRI_GID}")
+TRI_NAME = "Nifty 500 TRI buy & hold"
+
+# rebalance every N months (0 = every week)
+FREQ = {"Yearly": 12, "Half-yearly": 6, "Quarterly": 3, "Monthly": 1, "Weekly": 0}
+
+WEEKS_PER_YEAR = 52
+EQUAL = {name: 1 / len(INDICES) for name in INDICES}
+
+COLOURS = {"Portfolio": "#f43f5e", "Equal weight": "#94a3b8",
+           "Nifty": "#3b82f6", "Midcap": "#f59e0b", "Smallcap": "#10b981", "Gold": "#8b5cf6",
+           "Nifty 500 TRI": "#06b6d4"}
+BENCHMARKS = ["Equal weight", TRI_NAME] + [f"{n} buy & hold" for n in INDICES]
+
+
+def strategy_colour(label: str) -> str:
+    return COLOURS.get(label, COLOURS.get(label.replace(" buy & hold", ""), "#64748b"))
+
+
+def inr(x: float) -> str:
+    """Rupees with Indian digit grouping: 1234567 -> ₹12,34,567."""
+    digits = f"{abs(round(x)):d}"
+    if len(digits) > 3:
+        head, tail = digits[:-3], digits[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        digits = ",".join(parts + [tail])
+    return ("-" if x < 0 else "") + "₹" + digits
+
+
+# ---------------------------------------------------------------- data
+
+@st.cache_data(ttl=300)
+def load_prices() -> pd.DataFrame:
+    """Weekly closes of the 4 assets on the weeks where all 4 have a price."""
+    frames = []
+    for name, gid in ASSET_GIDS.items():
+        d = load_index(gid)[["Date", "Close"]]
+        d = d.assign(Week=d["Date"].dt.to_period("W")).drop_duplicates("Week", keep="last")
+        frames.append(d.set_index("Week").rename(columns={"Date": f"{name} date", "Close": name}))
+    both = pd.concat(frames, axis=1, join="inner").sort_index()
+    if len(both) < 2:
+        raise ValueError("Nifty, Midcap, Smallcap and Gold have no weeks in common")
+    both["Date"] = both[[f"{n} date" for n in ASSET_GIDS]].max(axis=1)
+    return both[["Date", *ASSET_GIDS]].reset_index(drop=True)
+
+
+@st.cache_data(ttl=300)
+def load_tri():
+    """Weekly closes of Nifty 500 TRI, indexed by week period. Returns (series, error)."""
+    try:
+        d = pd.read_csv(TRI_URL, header=None, usecols=[0, 1], names=["Date", "Close"])
+        d["Date"] = pd.to_datetime(d["Date"].astype(str).str.strip(), format="%d-%b-%y",
+                                   errors="coerce")
+        d["Close"] = pd.to_numeric(d["Close"].astype(str).str.replace(",", ""),
+                                   errors="coerce")
+        d = d.dropna().sort_values("Date")
+        if d.empty:
+            raise ValueError("no valid date / value rows found")
+        d = d.assign(Week=d["Date"].dt.to_period("W")).drop_duplicates("Week", keep="last")
+        return d.set_index("Week")["Close"].astype(float).sort_index(), None
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+@st.cache_data(ttl=300)
+def signal_data() -> dict:
+    return build_signal_data()
+
+
+# ---------------------------------------------------------------- backtest
+
+def rebalance_bars(dates: pd.Series, start: pd.Timestamp, months: int) -> list:
+    """Row numbers (in the weekly price table) where the portfolio is rebalanced.
+    A date inside a week uses that week's last trading day."""
+    d = dates.to_numpy()
+    first = int(np.searchsorted(d, start.to_datetime64(), side="left"))
+    if first >= len(d):
+        return []
+    if months == 0:
+        return list(range(first, len(d)))
+    bars, k = [first], 1
+    while True:
+        t = start + pd.DateOffset(months=months * k)
+        if t > dates.iloc[-1]:
+            break
+        i = int(np.searchsorted(d, t.to_datetime64(), side="left"))
+        if i > bars[-1]:
+            bars.append(i)
+        k += 1
+    return bars
+
+
+def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int):
+    """Target weights (0 to 1) for each rebalance bar, plus a table of the signals behind them.
+    A bar is skipped while any of the 6 signals is missing (e.g. before Gold data starts)."""
+    targets, rows = {}, []
+    for i in bars:
+        j = i - lag                      # the bar whose signals we read
+        if j < 0:
+            continue
+        signals, used = signals_for(data, prices["Date"].iloc[j])
+        if not all(signals.values()):
+            continue
+        pct = rank_weights(scores(signals))
+        targets[i] = {n: pct[n] / 100 for n in INDICES}
+        row = {"Trade date": prices["Date"].iloc[i],
+               "Signal week": used - pd.Timedelta(days=used.weekday())}
+        row.update({RATIOS[t][0]: s.upper() for t, s in signals.items()})
+        row.update({f"{n} %": pct[n] for n in INDICES})
+        row["_bar"] = i
+        rows.append(row)
+    return targets, pd.DataFrame(rows)
+
+
+def backtest(prices: pd.DataFrame, targets: dict, cost: float, initial: float):
+    """Buy the target weights on each rebalance bar, hold in between.
+    cost = fraction of every rupee bought or sold. Returns (equity curve, trade log)."""
+    px = prices[INDICES].to_numpy(dtype=float)
+    first = min(targets)
+    units = np.zeros(len(INDICES))
+    value = float(initial)
+    held = False
+    equity, log = [], {}
+    for i in range(first, len(prices)):
+        if held:
+            value = float((units * px[i]).sum())
+        if i in targets:
+            w = np.array([targets[i][n] for n in INDICES], dtype=float)
+            current = units * px[i]
+            traded = float(np.abs(value * w - current).sum())
+            fee = traded * cost
+            before = value
+            value -= fee
+            units = value * w / px[i]
+            held = True
+            log[i] = {"Traded % of portfolio": traded / before * 100,
+                      "Cost": fee, "Value after": value}
+        equity.append(value)
+    index = pd.DatetimeIndex(prices["Date"].iloc[first:])
+    return pd.Series(equity, index=index), pd.DataFrame.from_dict(log, orient="index")
+
+
+def tri_curve(prices: pd.DataFrame, tri: pd.Series, first: int, cost: float, initial: float):
+    """Buy Nifty TRI on bar `first` (same day as the portfolio's first purchase) and hold.
+    TRI weeks are matched to the portfolio's weekly bars; a missing TRI week uses the last
+    known value. Same entry cost as the other buy & hold curves. None if TRI has no data."""
+    weeks = prices["Date"].dt.to_period("W")
+    px = tri.reindex(weeks).ffill().to_numpy(dtype=float)[first:]
+    if len(px) == 0 or np.isnan(px[0]):
+        return None
+    px = pd.Series(px).ffill().to_numpy()
+    value0 = initial * (1 - cost)
+    equity = value0 * px / px[0]
+    return pd.Series(equity, index=pd.DatetimeIndex(prices["Date"].iloc[first:]))
+
+
+# ---------------------------------------------------------------- numbers
+
+def metrics(eq: pd.Series, initial: float, rf: float) -> dict:
+    ret = eq.pct_change().dropna()
+    years = (eq.index[-1] - eq.index[0]).days / 365.25
+    final = float(eq.iloc[-1])
+    cagr = (final / initial) ** (1 / years) - 1 if years > 0 else np.nan
+    vol = float(ret.std(ddof=1) * np.sqrt(WEEKS_PER_YEAR)) if len(ret) > 1 else np.nan
+    peak = np.maximum(eq.cummax(), initial)
+    mdd = float((eq / peak - 1).min())
+    sharpe = (ret.mean() * WEEKS_PER_YEAR - rf) / vol if vol and vol > 0 else np.nan
+    return {"Final value": final, "Total return %": (final / initial - 1) * 100,
+            "CAGR %": cagr * 100, "Volatility %": vol * 100, "Max drawdown %": mdd * 100,
+            "Sharpe": sharpe, "Calmar": cagr / abs(mdd) if mdd < 0 else np.nan,
+            "Years": years}
+
+
+def drawdown(eq: pd.Series, initial: float) -> pd.Series:
+    return (eq / np.maximum(eq.cummax(), initial) - 1) * 100
+
+
+def yearly_returns(curves: dict, initial: float) -> pd.DataFrame:
+    """Calendar-year return in %. The first and last years are part years."""
+    out = {}
+    for name, eq in curves.items():
+        ends = eq.groupby(eq.index.year).last()
+        prev = ends.shift(1)
+        prev.iloc[0] = initial
+        out[name] = (ends / prev - 1) * 100
+    df = pd.DataFrame(out)
+    df.index.name = "Year"
+    return df
+
+
+# ---------------------------------------------------------------- charts
+
+def curve_chart(curves: dict, names: list, title: str, log: bool = False, money: bool = True):
+    long = pd.concat([curves[n].rename("Value").rename_axis("Date").reset_index().assign(Strategy=n)
+                      for n in names])
+    colour_scale = alt.Scale(domain=names, range=[strategy_colour(n) for n in names])
+    fmt = ",.0f" if money else ".1f"
+    chart = alt.Chart(long).mark_line().encode(
+        x=alt.X("Date:T", title=None),
+        y=alt.Y("Value:Q", title=title,
+                scale=alt.Scale(type="log" if log else "linear", zero=False)),
+        color=alt.Color("Strategy:N", title=None, scale=colour_scale,
+                        legend=alt.Legend(orient="top")),
+        strokeWidth=alt.condition(alt.datum.Strategy == "Portfolio", alt.value(3), alt.value(1.5)),
+        tooltip=[alt.Tooltip("Date:T", format="%d/%m/%Y"), "Strategy:N",
+                 alt.Tooltip("Value:Q", title=title, format=fmt)],
+    )
+    st.altair_chart(chart.properties(height=380).interactive(), use_container_width=True)
+
+
+def allocation_chart(table: pd.DataFrame, last_date: pd.Timestamp):
+    wide = table[["Trade date", *[f"{n} %" for n in INDICES]]].copy()
+    wide.columns = ["Date", *INDICES]
+    end = wide.iloc[[-1]].copy()
+    end["Date"] = last_date                      # carry the last weights to the end
+    long = pd.concat([wide, end]).melt("Date", var_name="Asset", value_name="Weight")
+    chart = alt.Chart(long).mark_area(interpolate="step-after").encode(
+        x=alt.X("Date:T", title=None),
+        y=alt.Y("Weight:Q", title="Weight %", stack="zero", scale=alt.Scale(domain=[0, 100])),
+        color=alt.Color("Asset:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=INDICES, range=[COLOURS[n] for n in INDICES])),
+        order=alt.Order("Asset:N"),
+        tooltip=[alt.Tooltip("Date:T", format="%d/%m/%Y"), "Asset:N",
+                 alt.Tooltip("Weight:Q", format=".1f")],
+    )
+    st.altair_chart(chart.properties(height=300), use_container_width=True)
+
+
+def yearly_chart(yearly: pd.DataFrame, names: list):
+    long = yearly[names].reset_index().melt("Year", var_name="Strategy", value_name="Return")
+    try:
+        chart = alt.Chart(long).mark_bar().encode(
+            x=alt.X("Year:O", title=None),
+            xOffset="Strategy:N",                      # side-by-side bars need Altair 5 or newer
+            y=alt.Y("Return:Q", title="Return %"),
+            color=alt.Color("Strategy:N", title=None, legend=alt.Legend(orient="top"),
+                            scale=alt.Scale(domain=names,
+                                            range=[strategy_colour(n) for n in names])),
+            tooltip=["Year:O", "Strategy:N", alt.Tooltip("Return:Q", format=".1f")],
+        )
+        st.altair_chart(chart.properties(height=320), use_container_width=True)
+    except Exception:
+        st.info("The yearly bar chart needs Altair 5 or newer (pip install -U altair). "
+                "The table below has the same numbers.")
+
+
+# ---------------------------------------------------------------- page
+
+def render(oldest_first: bool = True) -> None:
+    st.title("Portfolio")
+    st.caption("What if you had invested using the Signal Dashboard weights ("
+               + " / ".join(f"{w}%" for w in RANK_WEIGHTS)
+               + ")? Each rebalance date the 4 assets are ranked by the 6 BUY / SELL / AVOID "
+               "votes and the money is moved to those weights. Long-only, always fully invested.")
+
+    try:
+        prices = load_prices()
+        data = signal_data()
+    except Exception as e:
+        st.error(f"Could not load data: {e}")
+        return
+    tri, tri_err = load_tri()
+
+    last_day = prices["Date"].iloc[-1]
+    c1, c2, c3, c4 = st.columns(4)
+    start = c1.date_input("Start date", value=date(2018, 4, 1), min_value=date(2008, 1, 1),
+                          max_value=last_day.date(), format="DD/MM/YYYY", key="pf_start")
+    amount = c2.number_input("Amount invested (₹)", min_value=1000, value=100000, step=10000,
+                             key="pf_amount")
+    freq = c3.selectbox("Rebalance", list(FREQ), index=0, key="pf_freq")
+    cost_pct = c4.number_input("Cost per trade (%)", min_value=0.0, max_value=5.0, value=0.10,
+                               step=0.05, key="pf_cost",
+                               help="Charged on every rupee bought or sold when rebalancing.")
+    c5, c6, c7, c8 = st.columns(4)
+    lag = 1 if c5.checkbox("Trade one week after the signal", value=True, key="pf_lag",
+                           help="Signals come from a weekly close, so the trade is made at "
+                                "the next weekly close.") else 0
+    rf = c6.number_input("Risk-free rate for Sharpe (%)", min_value=0.0, max_value=20.0,
+                         value=6.0, step=0.5, key="pf_rf") / 100
+    log_scale = c7.checkbox("Log scale on growth chart", value=False, key="pf_log")
+    options = BENCHMARKS if tri is not None else [b for b in BENCHMARKS if b != TRI_NAME]
+    default = [b for b in ["Equal weight", TRI_NAME, "Nifty buy & hold"] if b in options]
+    shown = c8.multiselect("Compare with", options, default=default, key="pf_bench")
+    if tri is None:
+        st.warning(f"Nifty 500 TRI could not be loaded: {tri_err}. Check that the sheet is "
+                   "shared as 'Anyone with the link can view' and that TRI_SHEET_ID / TRI_GID "
+                   "in portfolio.py are right.")
+
+    bars = rebalance_bars(prices["Date"], pd.Timestamp(start), FREQ[freq])
+    targets, table = build_targets(data, prices, bars, lag)
+    if not targets:
+        st.warning("No allocation is possible from this date: the 6 signals need data for all "
+                   f"4 assets. Data runs to {last_day:%d/%m/%Y}. Try an earlier start date.")
+        return
+
+    cost = cost_pct / 100
+    first = min(targets)
+    curves = {}
+    curves["Portfolio"], trades = backtest(prices, targets, cost, amount)
+    curves["Equal weight"], _ = backtest(prices, dict.fromkeys(targets, EQUAL), cost, amount)
+    for n in INDICES:
+        hold = {m: float(m == n) for m in INDICES}
+        curves[f"{n} buy & hold"], _ = backtest(prices, {first: hold}, cost, amount)
+    if tri is not None:
+        tri_eq = tri_curve(prices, tri, first, cost, amount)
+        if tri_eq is not None:
+            curves[TRI_NAME] = tri_eq
+        else:
+            st.warning("Nifty TRI has no value for the investing start week, so it is left out. "
+                       "Pick a later start date.")
+
+    port = curves["Portfolio"]
+    if len(port) < 8:
+        st.warning("Fewer than 8 weeks of history from this start date. Pick an earlier start.")
+        return
+
+    begin = prices["Date"].iloc[first]
+    if (begin.date() - start).days > 10:
+        st.info(f"Investing starts on {begin:%d/%m/%Y}, the first week where all 6 signals exist.")
+
+    stats = {name: metrics(eq, amount, rf) for name, eq in curves.items()}
+    me = stats["Portfolio"]
+    # main yardstick: Nifty TRI when available, else Nifty price index
+    ref_name = TRI_NAME if TRI_NAME in stats else "Nifty buy & hold"
+    ref = stats[ref_name]
+    ref_label = "Nifty 500 TRI" if ref_name == TRI_NAME else "Nifty"
+
+    # ---- headline numbers
+    m1, m2, m3, m4, m5 = st.columns(5)
+    profit = me["Final value"] - amount
+    m1.metric("Final value", inr(me["Final value"]),
+              f"{'+' if profit >= 0 else '-'}{inr(abs(profit))}")
+    m2.metric("Total return", f"{me['Total return %']:.1f}%",
+              f"{me['Total return %'] - ref['Total return %']:+.1f}% vs {ref_label}")
+    m3.metric("CAGR", f"{me['CAGR %']:.1f}%", f"{me['CAGR %'] - ref['CAGR %']:+.1f}% vs {ref_label}")
+    m4.metric("Max drawdown", f"{me['Max drawdown %']:.1f}%",
+              f"{me['Max drawdown %'] - ref['Max drawdown %']:+.1f}% vs {ref_label}")
+    m5.metric("Sharpe", f"{me['Sharpe']:.2f}", f"{me['Sharpe'] - ref['Sharpe']:+.2f} vs {ref_label}")
+    st.caption(f"{begin:%d/%m/%Y} to {port.index[-1]:%d/%m/%Y} ({me['Years']:.1f} years), "
+               f"{freq.lower()} rebalancing, {len(trades)} rebalances, "
+               f"cost paid {inr(trades['Cost'].sum())}.")
+
+    # ---- growth and drawdown
+    names = ["Portfolio"] + [b for b in BENCHMARKS if b in shown and b in curves]
+    st.subheader("Growth of your money")
+    curve_chart(curves, names, "Value (₹)", log=log_scale)
+    st.subheader("Drawdown")
+    dd = {n: drawdown(curves[n], amount) for n in names}
+    curve_chart(dd, names, "Drawdown %", money=False)
+
+    # ---- comparison table
+    st.subheader("Comparison")
+    summary = pd.DataFrame(stats).T
+    summary.insert(0, "Value", [inr(v) for v in summary["Final value"]])
+    summary = summary.drop(columns=["Final value", "Years"])
+    num = st.column_config.NumberColumn
+    st.dataframe(summary, use_container_width=True, column_config={
+        "Value": st.column_config.TextColumn(f"Final value of {inr(amount)}"),
+        "Total return %": num(format="%.1f%%"),
+        "CAGR %": num(format="%.1f%%"),
+        "Volatility %": num(format="%.1f%%"),
+        "Max drawdown %": num(format="%.1f%%"),
+        "Sharpe": num(format="%.2f"),
+        "Calmar": num(format="%.2f", help="CAGR divided by the size of the worst drawdown"),
+    })
+
+    # ---- allocation over time
+    st.subheader("Weights over time")
+    allocation_chart(table, port.index[-1])
+
+    # ---- calendar-year returns
+    st.subheader("Calendar-year returns")
+    yearly = yearly_returns({n: curves[n] for n in ["Portfolio", *BENCHMARKS] if n in curves},
+                            amount)
+    yearly_chart(yearly, names)
+    st.dataframe(yearly.sort_index(ascending=oldest_first), use_container_width=True,
+                 column_config={c: num(format="%.1f%%") for c in yearly.columns})
+    st.caption("The first and last year are part years (start date and latest week).")
+
+    # ---- what to hold now
+    st.subheader("Weights today")
+    now_signals, now_used = signals_for(data, last_day)
+    if all(now_signals.values()):
+        pct = rank_weights(scores(now_signals))
+        row = {"Date": f"{last_day:%d/%m/%Y}",
+               "Signal week": f"{now_used - pd.Timedelta(days=now_used.weekday()):%d/%m/%Y}"}
+        row.update({RATIOS[t][0]: s.upper() for t, s in now_signals.items()})
+        row.update(weights(now_signals))
+        st.dataframe(pd.DataFrame([row]).style.map(colour, subset=INDICES)
+                     .map(signal_colour, subset=SIGNAL_COLS),
+                     hide_index=True, use_container_width=True)
+        split = pd.DataFrame({"Asset": INDICES,
+                              "Weight %": [pct[n] for n in INDICES],
+                              f"Amount of {inr(amount)}": [inr(amount * pct[n] / 100)
+                                                           for n in INDICES]})
+        st.dataframe(split, hide_index=True, use_container_width=True,
+                     column_config={"Weight %": num(format="%.1f%%")})
+    else:
+        st.info("Not all 6 signals have data for the latest week.")
+
+    # ---- every rebalance
+    st.subheader("Every rebalance")
+    log = table.merge(trades, left_on="_bar", right_index=True).drop(columns="_bar")
+    log["Cost"] = log["Cost"].map(inr)
+    log["Value after"] = log["Value after"].map(inr)
+    log = log.rename(columns={"Cost": "Cost (₹)", "Value after": "Portfolio value (₹)"})
+    log = log.sort_values("Trade date", ascending=oldest_first)
+    st.dataframe(
+        log.style.map(signal_colour, subset=SIGNAL_COLS), hide_index=True,
+        use_container_width=True, height=420,
+        column_config={
+            "Trade date": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Signal week": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            **{f"{n} %": num(format="%.1f%%") for n in INDICES},
+            "Traded % of portfolio": num(format="%.1f%%"),
+        })
+
+    with st.expander("Assumptions and limits (read before trusting the numbers)"):
+        st.markdown(
+            "- **The signals look at the whole history.** The regression line and channel in "
+            "every ratio are fitted on all weeks, including weeks after each rebalance date, and "
+            "the buy / sell thresholds were chosen by looking at this same data. This flatters "
+            "the backtest. Live results will usually be worse.\n"
+            "- **Prices are index levels.** Nifty 100, Midcap 100 and Smallcap 100 exclude "
+            "dividends. GOLDBEES is a traded ETF price. Taxes, slippage and the ETF's expense "
+            "ratio beyond what the price already shows are not counted.\n"
+            "- **Nifty 500 TRI includes dividends, the portfolio's equity assets do not.** So "
+            "the TRI benchmark has a built-in head start of roughly the dividend yield per year. "
+            "It also covers the Nifty 500 universe, not Nifty 100. "
+            "It is a benchmark only, the portfolio cannot hold it. It is bought on the same "
+            "day as the portfolio's first purchase and pays the same entry cost.\n"
+            "- **Weekly data.** Trades happen at weekly closes. Drawdowns inside a week are not "
+            "seen.\n"
+            "- **Costs** are the percentage you set, charged on every rupee bought or sold, "
+            "including the first purchase.\n"
+            "- **Ties** (equal vote scores) are ranked by `TIE_ORDER` in dashboard.py, so the "
+            "weights are always exactly 40 / 30 / 20 / 10. The order is arbitrary, so it "
+            "decides who gets the bigger slice whenever scores are equal.\n"
+            "- **Not advice.** This replays past data. It does not predict what will happen.")
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title="Portfolio", layout="wide")
+    render()

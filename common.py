@@ -10,10 +10,20 @@ import streamlit as st
 
 SHEET_ID = "136p8k3fp8-sU5C0uBm5lVWXLpT_WUKor7vl7hEtEQ3k"
 
+# Gold lives in a different Google Sheet (written by the Apps Script)
+GOLD_SHEET_ID = "1kiOxwDzxY5NnyuwRkWi1MPvJcJvF2lIw9Rngyw4FkR0"
+
 # LargeCap: Google Sheet. MidCap and SmallCap: only the p1.py CSVs
 LARGECAP_GID = 981681976   # LargeCap_Weekly tab
+GOLD_GID = 639715564       # GOLDBEES_Weekly tab (in GOLD_SHEET_ID)
 MIDCAP_GID = "midcap100"
 SMALLCAP_GID = "smallcap100"
+
+# which spreadsheet each Google Sheet tab belongs to
+SHEET_IDS = {
+    LARGECAP_GID: SHEET_ID,
+    GOLD_GID: GOLD_SHEET_ID,
+}
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 CSV_FILES = {
@@ -21,22 +31,35 @@ CSV_FILES = {
     SMALLCAP_GID: DATA_DIR / "nifty_smallcap100_weekly.csv",
 }
 
-# Fixed buy rules. Buy only when BOTH are true:
-#   RSI < rsi   and   (Ratio - Lower channel) < diff
+# Fixed rules.
+#   BUY  when RSI < rsi       and (Ratio - Lower channel) < diff
+#   SELL when RSI > sell_rsi  and (Upper channel - Ratio) < sell_diff
+#   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
+# "scale" multiplies the ratio (default 100). Gold pairs need a bigger scale,
+# because GOLDBEES (~100) divided by an index (~20,000+) is a tiny number.
 BUY_RULES = {
-    "Midcap 100 / Smallcap 100": {"rsi": 50, "diff": 5},
-    "Nifty 100 / Nifty Midcap 100": {"rsi": 45, "diff": 2},
-    "Nifty100 / Nifty Smallcap100": {"rsi": 43, "diff": 2},
+    "Midcap 100 / Smallcap 100": {"rsi": 50, "diff": 5, "sell_rsi": 60, "sell_diff": 5},
+    "Nifty 100 / Nifty Midcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2},
+    "Nifty100 / Nifty Smallcap100": {"rsi": 43, "diff": 2, "sell_rsi": 60, "sell_diff": 2},
+    # Gold pairs: starting values only. Tune after looking at the charts.
+    "Gold / Nifty 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
+    "Gold / Midcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
+    "Gold / Smallcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
 }
 WEEKS_1Y = 52          # 1 year of weekly rows
 
-NAMES = {LARGECAP_GID: "LargeCap", MIDCAP_GID: "MidCap", SMALLCAP_GID: "SmallCap"}
+NAMES = {
+    LARGECAP_GID: "LargeCap",
+    MIDCAP_GID: "MidCap",
+    SMALLCAP_GID: "SmallCap",
+    GOLD_GID: "Gold",
+}
 
 RSI_PERIOD = 21  # weeks
 MA_PERIOD = 21   # weeks
 
 # channel width = regression line +/- this many standard deviations
-CHANNEL_WIDTH = 1.5        # all three dashboards
+CHANNEL_WIDTH = 1.5        # all dashboards
 
 
 def to_number(s: pd.Series) -> pd.Series:
@@ -45,8 +68,13 @@ def to_number(s: pd.Series) -> pd.Series:
 
 @st.cache_data(ttl=300)
 def load_sheet(gid: int) -> pd.DataFrame:
-    """Date, Close, RSI (21) from one live Google Sheet tab."""
-    url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export"
+    """Date, Close, RSI (21) from one live Google Sheet tab.
+
+    If the tab has no RSI column (the Gold tab has only Date and Close),
+    RSI is calculated here.
+    """
+    sheet_id = SHEET_IDS.get(gid, SHEET_ID)
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export"
     r = requests.get(url, params={"format": "csv", "gid": gid}, timeout=30)
     r.raise_for_status()
 
@@ -55,15 +83,20 @@ def load_sheet(gid: int) -> pd.DataFrame:
         df = pd.read_csv(io.StringIO(r.content.decode("utf-8")), dtype=str)
     except pd.errors.EmptyDataError:
         raise empty from None
-    if df.shape[1] < 3:
+    if df.shape[1] < 2:
         raise empty
 
-    df = df.iloc[:, :3]
-    df.columns = ["Date", "Close", "RSI (21)"]
+    has_rsi = df.shape[1] >= 3
+    df = df.iloc[:, :3] if has_rsi else df.iloc[:, :2]
+    df.columns = ["Date", "Close", "RSI (21)"] if has_rsi else ["Date", "Close"]
     dates = df["Date"].astype(str).str.strip().str.replace("-", "/", regex=False)
     df["Date"] = pd.to_datetime(dates, format="%d/%m/%Y", errors="coerce")
     df["Close"] = to_number(df["Close"])
-    df["RSI (21)"] = to_number(df["RSI (21)"])
+    if has_rsi:
+        df["RSI (21)"] = to_number(df["RSI (21)"])
+    else:
+        df = df.dropna(subset=["Date", "Close"]).sort_values("Date").reset_index(drop=True)
+        df["RSI (21)"] = calc_rsi(df["Close"])
     return df
 
 
@@ -123,13 +156,15 @@ def fit_line(y: pd.Series):
 
 
 def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
+    """'buy', 'sell' or 'avoid' for every week."""
     rule = BUY_RULES[title]
     buy = (df["RSI"] < rule["rsi"]) & (df["Ratio - Lower channel"] < rule["diff"])
-    return np.where(buy, "buy", "avoid")
+    sell = (df["RSI"] > rule["sell_rsi"]) & (df["Upper channel - Ratio"] < rule["sell_diff"])
+    return np.select([buy & ~sell, sell & ~buy], ["buy", "sell"], default="avoid")
 
 
 def show_chart(df: pd.DataFrame, title: str) -> None:
-    """Ratio with regression line and channel. Green triangles are buy weeks."""
+    """Ratio with regression line and channel. Green triangles up = buy, red triangles down = sell."""
     names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
     lines = df.melt("Date", names, var_name="Line", value_name="Value")
     y_axis = alt.Y("Value:Q", title=title, scale=alt.Scale(zero=False))
@@ -142,7 +177,7 @@ def show_chart(df: pd.DataFrame, title: str) -> None:
                                         range=["#3b82f6", "#ef4444", "#9ca3af", "#9ca3af"])),
     )
     buys = df[df["Signal"] == "buy"].rename(columns={"Ratio": "Value"})
-    markers = alt.Chart(buys).mark_point(
+    buy_markers = alt.Chart(buys).mark_point(
         shape="triangle-up", size=90, filled=True, color="#16a34a", opacity=1
     ).encode(
         x="Date:T",
@@ -152,12 +187,23 @@ def show_chart(df: pd.DataFrame, title: str) -> None:
                  alt.Tooltip("RSI:Q", format=".2f"),
                  alt.Tooltip("Ratio - Lower channel:Q", title="Diff", format=".2f")],
     )
-    st.altair_chart((line_chart + markers).properties(height=450).interactive(),
+    sells = df[df["Signal"] == "sell"].rename(columns={"Ratio": "Value"})
+    sell_markers = alt.Chart(sells).mark_point(
+        shape="triangle-down", size=90, filled=True, color="#dc2626", opacity=1
+    ).encode(
+        x="Date:T",
+        y=y_axis,
+        tooltip=[alt.Tooltip("Date:T", title="Sell week", format="%d/%m/%Y"),
+                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
+                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("Upper channel - Ratio:Q", title="Diff", format=".2f")],
+    )
+    st.altair_chart((line_chart + buy_markers + sell_markers).properties(height=450).interactive(),
                     use_container_width=True)
 
 
-def build_ratio(top_gid: int, bottom_gid: int) -> pd.DataFrame:
-    """Ratio = top close / bottom close, matched week by week."""
+def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
+    """Ratio = top close / bottom close * scale, matched week by week."""
     top = load_index(top_gid)[["Date", "Close"]]
     bottom = load_index(bottom_gid)[["Date", "Close"]]
     # match by week, as the sheet and the CSVs may date the same week differently
@@ -168,7 +214,8 @@ def build_ratio(top_gid: int, bottom_gid: int) -> pd.DataFrame:
     if len(both) < 2:
         raise ValueError("the two indices have no weeks in common")
 
-    df = pd.DataFrame({"Date": both["Date"], "Ratio": both["Close_top"] / both["Close_bottom"]*100})
+    df = pd.DataFrame({"Date": both["Date"],
+                       "Ratio": both["Close_top"] / both["Close_bottom"] * scale})
     df = df.reset_index(drop=True)
     df["RSI"] = calc_rsi(df["Ratio"])
     df["Moving average"] = df["RSI"].rolling(MA_PERIOD).mean()   # average of RSI
@@ -183,17 +230,19 @@ def build_ratio(top_gid: int, bottom_gid: int) -> pd.DataFrame:
     df["Residual SD"] = sd                                 # =$K$2
     df["Upper channel"] = df["Regression line"] + CHANNEL_WIDTH * sd
     df["Lower channel"] = df["Regression line"] - CHANNEL_WIDTH * sd
-    df["Ratio - Lower channel"] = df["Ratio"] - df["Lower channel"]
+    df["Ratio - Lower channel"] = df["Ratio"] - df["Lower channel"]   # used by BUY
+    df["Upper channel - Ratio"] = df["Upper channel"] - df["Ratio"]   # used by SELL
     # 1-year returns on the ratio, in %
     df["1Y forward ret %"] = (df["Ratio"].shift(-WEEKS_1Y) / df["Ratio"] - 1) * 100
     df["2Y forward ret %"] = (df["Ratio"].shift(-2 * WEEKS_1Y) / df["Ratio"] - 1) * 100
     return df
 
 
-def show_ratio_tab(title: str, top_gid: int, bottom_gid: int, oldest_first: bool) -> None:
+def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
     st.subheader(title)
     try:
-        df = build_ratio(top_gid, bottom_gid)
+        scale = BUY_RULES[title].get("scale", 100)
+        df = build_ratio(top_gid, bottom_gid, scale)
     except Exception as e:
         st.error(f"Could not load {title}: {e}")
         return
@@ -206,7 +255,8 @@ def show_ratio_tab(title: str, top_gid: int, bottom_gid: int, oldest_first: bool
     st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
     rule = BUY_RULES[title]
     st.caption(f"Buy when RSI < {rule['rsi']} and Ratio - Lower channel < {rule['diff']}. "
-               f"Green triangle = buy week.")
+               f"Sell when RSI > {rule['sell_rsi']} and Upper channel - Ratio < {rule['sell_diff']}. "
+               f"Green triangle up = buy week, red triangle down = sell week.")
     show_chart(df, title)
 
     num = st.column_config.NumberColumn
@@ -228,6 +278,7 @@ def show_ratio_tab(title: str, top_gid: int, bottom_gid: int, oldest_first: bool
             "Upper channel": num(format="%.9f"),
             "Lower channel": num(format="%.9f"),
             "Ratio - Lower channel": num(f"{title} - Lower channel", format="%.4f"),
+            "Upper channel - Ratio": num(f"Upper channel - {title}", format="%.4f"),
             "1Y forward ret %": num(format="%.2f%%"),
             "2Y forward ret %": num(format="%.2f%%"),
         },

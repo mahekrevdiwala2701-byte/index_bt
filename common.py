@@ -170,31 +170,44 @@ def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
     sell = (df["RSI"] > rule["sell_rsi"]) & (df["Upper channel - Ratio"] < rule["sell_diff"])
     return np.select([buy & ~sell, sell & ~buy], ["buy", "sell"], default="avoid")
 
-
 def show_chart(df: pd.DataFrame, title: str) -> None:
-    """Flat signal strip: a straight line with BUY (green up) and SELL (red down) markers.
-    Ratio, regression line and channel are still calculated in build_ratio(), just not drawn."""
-    flat = pd.DataFrame({"Date": df["Date"], "Level": 0.0})
-    y_axis = alt.Y("Level:Q", axis=None, scale=alt.Scale(domain=[-1, 1]))
-    x_axis = alt.X("Date:T", title=None)
+    """Ratio with regression line and channel. Green triangles up = buy, red triangles down = sell."""
+    names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
+    lines = df.melt("Date", names, var_name="Line", value_name="Value")
+    y_axis = alt.Y("Value:Q", title=title, scale=alt.Scale(zero=False))
 
-    baseline = alt.Chart(flat).mark_line(color="#9ca3af", strokeWidth=1.5).encode(x=x_axis, y=y_axis)
-
-    marks = df[df["Signal"].isin(["buy", "sell"])].assign(Level=0.0)
-    marks = marks.assign(Label=marks["Signal"].str.upper())
-    markers = alt.Chart(marks).mark_point(size=110, filled=True, opacity=1).encode(
-        x=x_axis,
+    line_chart = alt.Chart(lines).mark_line().encode(
+        x=alt.X("Date:T", title=None),
         y=y_axis,
-        shape=alt.Shape("Signal:N", legend=None,
-                        scale=alt.Scale(domain=["buy", "sell"],
-                                        range=["triangle-up", "triangle-down"])),
-        color=alt.Color("Signal:N", title=None, legend=None,
-                        scale=alt.Scale(domain=["buy", "sell"], range=["#16a34a", "#dc2626"])),
-        tooltip=[alt.Tooltip("Date:T", title="Week", format="%d/%m/%Y"),
-                 alt.Tooltip("Label:N", title="Signal")],
+        color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=names,
+                                        range=["#3b82f6", "#ef4444", "#9ca3af", "#9ca3af"])),
     )
-    st.altair_chart((baseline + markers).properties(height=140).interactive(bind_y=False),
+    buys = df[df["Signal"] == "buy"].rename(columns={"Ratio": "Value"})
+    buy_markers = alt.Chart(buys).mark_point(
+        shape="triangle-up", size=90, filled=True, color="#16a34a", opacity=1
+    ).encode(
+        x="Date:T",
+        y=y_axis,
+        tooltip=[alt.Tooltip("Date:T", title="Buy week", format="%d/%m/%Y"),
+                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
+                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("Ratio - Lower channel:Q", title="Diff", format=".2f")],
+    )
+    sells = df[df["Signal"] == "sell"].rename(columns={"Ratio": "Value"})
+    sell_markers = alt.Chart(sells).mark_point(
+        shape="triangle-down", size=90, filled=True, color="#dc2626", opacity=1
+    ).encode(
+        x="Date:T",
+        y=y_axis,
+        tooltip=[alt.Tooltip("Date:T", title="Sell week", format="%d/%m/%Y"),
+                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
+                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("Upper channel - Ratio:Q", title="Diff", format=".2f")],
+    )
+    st.altair_chart((line_chart + buy_markers + sell_markers).properties(height=450).interactive(),
                     use_container_width=True)
+
 def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     """Ratio = top close / bottom close * scale, matched week by week."""
     top = load_index(top_gid)[["Date", "Close"]]
@@ -235,8 +248,51 @@ HIDDEN_COLS = ["c(x)", "Slope", "Intercept", "Regression line", "Residual", "Res
 SHOWN_COLS = ["Date", "Ratio", "RSI", "Moving average", "Signal",
               "1Y forward ret %", "2Y forward ret %"]
 
-
 def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
+    st.subheader(title)
+    try:
+        scale = BUY_RULES[title].get("scale", 100)
+        df = build_ratio(top_gid, bottom_gid, scale)
+    except Exception as e:
+        st.error(f"Could not load {title}: {e}")
+        return
+
+    st.caption(f"Fitted on {len(df)} weeks, {df['Date'].min():%d/%m/%Y} to "
+               f"{df['Date'].max():%d/%m/%Y}  |  Slope {df['Slope'].iloc[0]:.10f}  |  "
+               f"Intercept {df['Intercept'].iloc[0]:.7f}")
+    df["Signal"] = make_signal(df, title)
+    latest = df.iloc[-1]
+    st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
+    rule = BUY_RULES[title]
+    st.caption(f"Buy when RSI < {rule['rsi']} and Ratio - Lower channel < {rule['diff']}. "
+               f"Sell when RSI > {rule['sell_rsi']} and Upper channel - Ratio < {rule['sell_diff']}. "
+               f"Green triangle up = buy week, red triangle down = sell week.")
+    show_chart(df, title)
+
+    num = st.column_config.NumberColumn
+    st.dataframe(
+        df.sort_values("Date", ascending=oldest_first),
+        use_container_width=True,
+        height=700,
+        hide_index=True,
+        column_config={
+            "Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Ratio": num(title, format="%.4f"),
+            "RSI": num(format="%.2f"),
+            "Moving average": num(format="%.2f"),
+            "Slope": num(format="%.10f"),
+            "Intercept": num(format="%.9f"),
+            "Regression line": num(format="%.9f"),
+            "Residual": num(format="%.4f"),
+            "Residual SD": num(format="%.4f"),
+            "Upper channel": num(format="%.9f"),
+            "Lower channel": num(format="%.9f"),
+            "Ratio - Lower channel": num(f"{title} - Lower channel", format="%.4f"),
+            "Upper channel - Ratio": num(f"Upper channel - {title}", format="%.4f"),
+            "1Y forward ret %": num(format="%.2f%%"),
+            "2Y forward ret %": num(format="%.2f%%"),
+        },
+    )
     st.subheader(title)
     try:
         scale = BUY_RULES[title].get("scale", 100)

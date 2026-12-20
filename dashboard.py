@@ -14,9 +14,11 @@ RATIOS = {
     "Midcap 100 / Smallcap 100": ("Midcap/Smallcap", "Midcap", "Smallcap", MIDCAP_GID, SMALLCAP_GID),
     "Nifty 100 / Nifty Midcap 100": ("Nifty/Midcap", "Nifty", "Midcap", LARGECAP_GID, MIDCAP_GID),
     "Nifty100 / Nifty Smallcap100": ("Nifty/Smallcap", "Nifty", "Smallcap", LARGECAP_GID, SMALLCAP_GID),
-    "Gold / Nifty 100": ("Gold/Nifty", "Gold", "Nifty", GOLD_GID, LARGECAP_GID),
-    "Gold / Midcap 100": ("Gold/Midcap", "Gold", "Midcap", GOLD_GID, MIDCAP_GID),
-    "Gold / Smallcap 100": ("Gold/Smallcap", "Gold", "Smallcap", GOLD_GID, SMALLCAP_GID),
+    # Gold is the SECOND index in these three, so a BUY here votes Nifty/Midcap/Smallcap up
+    # and Gold down; a SELL votes Gold up and the equity index down.
+    "Nifty 100 / Gold": ("Nifty/Gold", "Nifty", "Gold", LARGECAP_GID, GOLD_GID),
+    "Midcap 100 / Gold": ("Midcap/Gold", "Midcap", "Gold", MIDCAP_GID, GOLD_GID),
+    "Smallcap 100 / Gold": ("Smallcap/Gold", "Smallcap", "Gold", SMALLCAP_GID, GOLD_GID),
 }
 INDICES = ["Nifty", "Midcap", "Smallcap", "Gold"]
 SIGNAL_COLS = [v[0] for v in RATIOS.values()]

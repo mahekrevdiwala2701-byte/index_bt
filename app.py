@@ -4,13 +4,13 @@ import streamlit as st
 st.set_page_config(page_title="Index Data", layout="wide")
 
 import dashboard  # noqa: E402
-import gold_midcap  # noqa: E402
-import gold_nifty  # noqa: E402
-import gold_smallcap  # noqa: E402
 import index_data  # noqa: E402
+import midcap_gold  # noqa: E402
 import midcap_smallcap  # noqa: E402
+import nifty_gold  # noqa: E402
 import nifty_midcap  # noqa: E402
 import nifty_smallcap  # noqa: E402
+import smallcap_gold  # noqa: E402
 import portfolio  # noqa: E402
 
 order = st.radio("Date order", ["Oldest first", "Newest first"], horizontal=True)
@@ -24,9 +24,9 @@ PAGES = {
     "Midcap / Smallcap": midcap_smallcap,
     "Nifty / Nifty Midcap": nifty_midcap,
     "Nifty / Nifty Smallcap": nifty_smallcap,
-    "Gold / Nifty": gold_nifty,
-    "Gold / Midcap": gold_midcap,
-    "Gold / Smallcap": gold_smallcap,
+    "Nifty / Gold": nifty_gold,
+    "Midcap / Gold": midcap_gold,
+    "Smallcap / Gold": smallcap_gold,
     "Index Data": index_data,
 }
 

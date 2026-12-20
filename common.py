@@ -37,14 +37,22 @@ CSV_FILES = {
 #   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
 # "scale" multiplies the ratio (default 100). Gold pairs need a bigger scale,
 # because GOLDBEES (~100) divided by an index (~20,000+) is a tiny number.
+# Fixed rules.
+#   BUY  when RSI < rsi       and (Ratio - Lower channel) < diff
+#   SELL when RSI > sell_rsi  and (Upper channel - Ratio) < sell_diff
+#   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
+# "scale" multiplies the ratio (default 100). The diff thresholds are in ratio units, so the
+# ratio should sit around the same size (roughly 20-80) for every pair.
+# GOLDBEES (~100) against an index (~20,000+) needs a scale of 10000 one way round
+# (Gold / Index) and a scale of 0.1 the other way round (Index / Gold).
 BUY_RULES = {
     "Midcap 100 / Smallcap 100": {"rsi": 50, "diff": 5, "sell_rsi": 60, "sell_diff": 5},
     "Nifty 100 / Nifty Midcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2},
     "Nifty100 / Nifty Smallcap100": {"rsi": 43, "diff": 2, "sell_rsi": 60, "sell_diff": 2},
-    # Gold pairs: starting values only. Tune after looking at the charts.
-    "Gold / Nifty 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
-    "Gold / Midcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
-    "Gold / Smallcap 100": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 10000},
+    # Index / Gold pairs: starting values only. Tune after looking at the signals.
+    "Nifty 100 / Gold": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 0.1},
+    "Midcap 100 / Gold": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 0.1},
+    "Smallcap 100 / Gold": {"rsi": 45, "diff": 2, "sell_rsi": 60, "sell_diff": 2, "scale": 0.1},
 }
 WEEKS_1Y = 52          # 1 year of weekly rows
 
@@ -164,44 +172,29 @@ def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
 
 
 def show_chart(df: pd.DataFrame, title: str) -> None:
-    """Ratio with regression line and channel. Green triangles up = buy, red triangles down = sell."""
-    names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
-    lines = df.melt("Date", names, var_name="Line", value_name="Value")
-    y_axis = alt.Y("Value:Q", title=title, scale=alt.Scale(zero=False))
+    """Flat signal strip: a straight line with BUY (green up) and SELL (red down) markers.
+    Ratio, regression line and channel are still calculated in build_ratio(), just not drawn."""
+    flat = pd.DataFrame({"Date": df["Date"], "Level": 0.0})
+    y_axis = alt.Y("Level:Q", axis=None, scale=alt.Scale(domain=[-1, 1]))
+    x_axis = alt.X("Date:T", title=None)
 
-    line_chart = alt.Chart(lines).mark_line().encode(
-        x=alt.X("Date:T", title=None),
+    baseline = alt.Chart(flat).mark_line(color="#9ca3af", strokeWidth=1.5).encode(x=x_axis, y=y_axis)
+
+    marks = df[df["Signal"].isin(["buy", "sell"])].assign(Level=0.0)
+    marks = marks.assign(Label=marks["Signal"].str.upper())
+    markers = alt.Chart(marks).mark_point(size=110, filled=True, opacity=1).encode(
+        x=x_axis,
         y=y_axis,
-        color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
-                        scale=alt.Scale(domain=names,
-                                        range=["#3b82f6", "#ef4444", "#9ca3af", "#9ca3af"])),
+        shape=alt.Shape("Signal:N", legend=None,
+                        scale=alt.Scale(domain=["buy", "sell"],
+                                        range=["triangle-up", "triangle-down"])),
+        color=alt.Color("Signal:N", title=None, legend=None,
+                        scale=alt.Scale(domain=["buy", "sell"], range=["#16a34a", "#dc2626"])),
+        tooltip=[alt.Tooltip("Date:T", title="Week", format="%d/%m/%Y"),
+                 alt.Tooltip("Label:N", title="Signal")],
     )
-    buys = df[df["Signal"] == "buy"].rename(columns={"Ratio": "Value"})
-    buy_markers = alt.Chart(buys).mark_point(
-        shape="triangle-up", size=90, filled=True, color="#16a34a", opacity=1
-    ).encode(
-        x="Date:T",
-        y=y_axis,
-        tooltip=[alt.Tooltip("Date:T", title="Buy week", format="%d/%m/%Y"),
-                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
-                 alt.Tooltip("RSI:Q", format=".2f"),
-                 alt.Tooltip("Ratio - Lower channel:Q", title="Diff", format=".2f")],
-    )
-    sells = df[df["Signal"] == "sell"].rename(columns={"Ratio": "Value"})
-    sell_markers = alt.Chart(sells).mark_point(
-        shape="triangle-down", size=90, filled=True, color="#dc2626", opacity=1
-    ).encode(
-        x="Date:T",
-        y=y_axis,
-        tooltip=[alt.Tooltip("Date:T", title="Sell week", format="%d/%m/%Y"),
-                 alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
-                 alt.Tooltip("RSI:Q", format=".2f"),
-                 alt.Tooltip("Upper channel - Ratio:Q", title="Diff", format=".2f")],
-    )
-    st.altair_chart((line_chart + buy_markers + sell_markers).properties(height=450).interactive(),
+    st.altair_chart((baseline + markers).properties(height=140).interactive(bind_y=False),
                     use_container_width=True)
-
-
 def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     """Ratio = top close / bottom close * scale, matched week by week."""
     top = load_index(top_gid)[["Date", "Close"]]
@@ -236,9 +229,45 @@ def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     df["1Y forward ret %"] = (df["Ratio"].shift(-WEEKS_1Y) / df["Ratio"] - 1) * 100
     df["2Y forward ret %"] = (df["Ratio"].shift(-2 * WEEKS_1Y) / df["Ratio"] - 1) * 100
     return df
+# Calculated for every ratio (the signals need them) but not shown on screen.
+HIDDEN_COLS = ["c(x)", "Slope", "Intercept", "Regression line", "Residual", "Residual SD",
+               "Upper channel", "Lower channel", "Ratio - Lower channel", "Upper channel - Ratio"]
+SHOWN_COLS = ["Date", "Ratio", "RSI", "Moving average", "Signal",
+              "1Y forward ret %", "2Y forward ret %"]
 
 
 def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
+    st.subheader(title)
+    try:
+        scale = BUY_RULES[title].get("scale", 100)
+        df = build_ratio(top_gid, bottom_gid, scale)
+    except Exception as e:
+        st.error(f"Could not load {title}: {e}")
+        return
+
+    df["Signal"] = make_signal(df, title)
+    latest = df.iloc[-1]
+    st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
+    st.caption(f"{len(df)} weeks, {df['Date'].min():%d/%m/%Y} to {df['Date'].max():%d/%m/%Y}  |  "
+               f"Green triangle up = BUY week, red triangle down = SELL week.")
+    show_chart(df, title)
+
+    num = st.column_config.NumberColumn
+    table = df[SHOWN_COLS].assign(Signal=df["Signal"].str.upper())
+    st.dataframe(
+        table.sort_values("Date", ascending=oldest_first),
+        use_container_width=True,
+        height=700,
+        hide_index=True,
+        column_config={
+            "Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Ratio": num(title, format="%.4f"),
+            "RSI": num(format="%.2f"),
+            "Moving average": num(format="%.2f"),
+            "1Y forward ret %": num(format="%.2f%%"),
+            "2Y forward ret %": num(format="%.2f%%"),
+        },
+    )
     st.subheader(title)
     try:
         scale = BUY_RULES[title].get("scale", 100)

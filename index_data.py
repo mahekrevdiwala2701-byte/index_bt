@@ -22,6 +22,8 @@ def render(oldest_first: bool) -> None:
             df["Intercept"] = intercept
             df["Regression line"] = intercept + slope * x
             df["Residual"] = df["Close"] - df["Regression line"]
+            # slope / intercept / regression line / residual stay calculated, just not shown
+            df = df.drop(columns=["Slope", "Intercept", "Regression line", "Residual"])
             st.dataframe(
                 df.sort_values("Date", ascending=oldest_first),
                 use_container_width=True,
@@ -29,7 +31,6 @@ def render(oldest_first: bool) -> None:
                 hide_index=True,
                 column_config={
                     "Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                    "Slope": num(format="%.6f"),
-                    **{c: num(format="%.2f") for c in df.columns if c not in ("Date", "Slope")},
+                    **{c: num(format="%.2f") for c in df.columns if c != "Date"},
                 },
             )

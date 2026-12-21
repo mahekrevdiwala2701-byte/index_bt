@@ -1,6 +1,8 @@
 """Portfolio tab: what if you had invested using the Signal Dashboard weights (40/30/20/10)?
 
-The portfolio is long-only and always fully invested. On every rebalance date it reads the
+The portfolio is long-only and always fully invested. By default the 6 ratio signals are
+checked every week and the portfolio is rebalanced only in a week where at least one signal
+changed (a fixed calendar schedule can be picked instead). On every rebalance it reads the
 6 ratio signals, ranks Nifty / Midcap / Smallcap / Gold by votes, and buys the rank weights
 from dashboard.py (RANK_WEIGHTS). Weekly closes are used, so everything happens on weekly bars.
 
@@ -17,7 +19,8 @@ import streamlit as st
 
 from common import GOLD_GID, LARGECAP_GID, MIDCAP_GID, SMALLCAP_GID, load_index
 from dashboard import (INDICES, RANK_WEIGHTS, RATIOS, SIGNAL_COLS, build_signal_data,
-                       colour, rank_weights, scores, signal_colour, signals_for, weights)
+                       changed_signals, colour, label, rank_weights, scores, signal_colour,
+                       signals_for, weights)
 
 ASSET_GIDS = {"Nifty": LARGECAP_GID, "Midcap": MIDCAP_GID,
               "Smallcap": SMALLCAP_GID, "Gold": GOLD_GID}
@@ -30,8 +33,13 @@ TRI_URL = (f"https://docs.google.com/spreadsheets/d/{TRI_SHEET_ID}/export"
            f"?format=csv&gid={TRI_GID}")
 TRI_NAME = "Nifty 500 TRI buy & hold"
 
-# rebalance every N months (0 = every week)
-FREQ = {"Yearly": 12, "Half-yearly": 6, "Quarterly": 3, "Monthly": 1, "Weekly": 0}
+# rebalance every N months (0 = every week).
+# ON_CHANGE = check the 6 signals every week and rebalance only in a week where at least one
+# of them changed (the first purchase is always made).
+ON_CHANGE = "change"
+FREQ = {"Weekly check: rebalance when any signal changes": ON_CHANGE,
+        "Yearly": 12, "Half-yearly": 6, "Quarterly": 3, "Monthly": 1,
+        "Every week (always)": 0}
 
 WEEKS_PER_YEAR = 52
 EQUAL = {name: 1 / len(INDICES) for name in INDICES}
@@ -110,7 +118,7 @@ def rebalance_bars(dates: pd.Series, start: pd.Timestamp, months: int) -> list:
     first = int(np.searchsorted(d, start.to_datetime64(), side="left"))
     if first >= len(d):
         return []
-    if months == 0:
+    if months == 0 or months == ON_CHANGE:          # every weekly bar is checked
         return list(range(first, len(d)))
     bars, k = [first], 1
     while True:
@@ -124,10 +132,14 @@ def rebalance_bars(dates: pd.Series, start: pd.Timestamp, months: int) -> list:
     return bars
 
 
-def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int):
+def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int,
+                  only_on_change: bool = False):
     """Target weights (0 to 1) for each rebalance bar, plus a table of the signals behind them.
-    A bar is skipped while any of the 6 signals is missing (e.g. before Gold data starts)."""
+    A bar is skipped while any of the 6 signals is missing (e.g. before Gold data starts).
+    only_on_change=True: bars are checked every week, but a bar becomes a rebalance only if
+    at least one of the 6 signals is different from the previous week's (first bar always buys)."""
     targets, rows = {}, []
+    prev = None
     for i in bars:
         j = i - lag                      # the bar whose signals we read
         if j < 0:
@@ -135,11 +147,16 @@ def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int):
         signals, used = signals_for(data, prices["Date"].iloc[j])
         if not all(signals.values()):
             continue
+        changes = changed_signals(prev, signals)
+        if only_on_change and prev is not None and not changes:
+            continue                     # nothing changed this week: hold, no trade
+        prev = signals
         pct = rank_weights(scores(signals))
         targets[i] = {n: pct[n] / 100 for n in INDICES}
         row = {"Trade date": prices["Date"].iloc[i],
                "Signal week": used - pd.Timedelta(days=used.weekday())}
-        row.update({RATIOS[t][0]: s.upper() for t, s in signals.items()})
+        row.update({RATIOS[t][0]: label(s) for t, s in signals.items()})
+        row["Changed"] = ", ".join(changes) if changes else "START"
         row.update({f"{n} %": pct[n] for n in INDICES})
         row["_bar"] = i
         rows.append(row)
@@ -284,8 +301,9 @@ def render(oldest_first: bool = True) -> None:
     st.title("Portfolio")
     st.caption("What if you had invested using the Signal Dashboard weights ("
                + " / ".join(f"{w}%" for w in RANK_WEIGHTS)
-               + ")? Each rebalance date the 4 assets are ranked by the 6 BUY / SELL / AVOID "
-               "votes and the money is moved to those weights. Long-only, always fully invested.")
+               + ")? Each rebalance date the 4 assets are ranked by the 6 BUY / SELL "
+               "votes (AVOID is ignored: each ratio keeps its last BUY or SELL) and the money is "
+               "moved to those weights. Long-only, always fully invested.")
 
     try:
         prices = load_prices()
@@ -321,7 +339,8 @@ def render(oldest_first: bool = True) -> None:
                    "in portfolio.py are right.")
 
     bars = rebalance_bars(prices["Date"], pd.Timestamp(start), FREQ[freq])
-    targets, table = build_targets(data, prices, bars, lag)
+    targets, table = build_targets(data, prices, bars, lag,
+                                   only_on_change=FREQ[freq] == ON_CHANGE)
     if not targets:
         st.warning("No allocation is possible from this date: the 6 signals need data for all "
                    f"4 assets. Data runs to {last_day:%d/%m/%Y}. Try an earlier start date.")
@@ -371,7 +390,7 @@ def render(oldest_first: bool = True) -> None:
               f"{me['Max drawdown %'] - ref['Max drawdown %']:+.1f}% vs {ref_label}")
     m5.metric("Sharpe", f"{me['Sharpe']:.2f}", f"{me['Sharpe'] - ref['Sharpe']:+.2f} vs {ref_label}")
     st.caption(f"{begin:%d/%m/%Y} to {port.index[-1]:%d/%m/%Y} ({me['Years']:.1f} years), "
-               f"{freq.lower()} rebalancing, {len(trades)} rebalances, "
+               f"rebalance: {freq.lower()}, {len(trades)} rebalances, "
                f"cost paid {inr(trades['Cost'].sum())}.")
 
     # ---- growth and drawdown
@@ -418,7 +437,7 @@ def render(oldest_first: bool = True) -> None:
         pct = rank_weights(scores(now_signals))
         row = {"Date": f"{last_day:%d/%m/%Y}",
                "Signal week": f"{now_used - pd.Timedelta(days=now_used.weekday()):%d/%m/%Y}"}
-        row.update({RATIOS[t][0]: s.upper() for t, s in now_signals.items()})
+        row.update({RATIOS[t][0]: label(s) for t, s in now_signals.items()})
         row.update(weights(now_signals))
         st.dataframe(pd.DataFrame([row]).style.map(colour, subset=INDICES)
                      .map(signal_colour, subset=SIGNAL_COLS),

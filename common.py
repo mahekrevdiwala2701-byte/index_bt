@@ -35,12 +35,6 @@ CSV_FILES = {
 #   BUY  when RSI < rsi       and (Ratio - Lower channel) < diff
 #   SELL when RSI > sell_rsi  and (Upper channel - Ratio) < sell_diff
 #   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
-# "scale" multiplies the ratio (default 100). Gold pairs need a bigger scale,
-# because GOLDBEES (~100) divided by an index (~20,000+) is a tiny number.
-# Fixed rules.
-#   BUY  when RSI < rsi       and (Ratio - Lower channel) < diff
-#   SELL when RSI > sell_rsi  and (Upper channel - Ratio) < sell_diff
-#   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
 # "scale" multiplies the ratio (default 100). The diff thresholds are in ratio units, so the
 # ratio should sit around the same size (roughly 20-80) for every pair.
 # GOLDBEES (~100) against an index (~20,000+) needs a scale of 10000 one way round
@@ -170,6 +164,7 @@ def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
     sell = (df["RSI"] > rule["sell_rsi"]) & (df["Upper channel - Ratio"] < rule["sell_diff"])
     return np.select([buy & ~sell, sell & ~buy], ["buy", "sell"], default="avoid")
 
+
 def show_chart(df: pd.DataFrame, title: str) -> None:
     """Ratio with regression line and channel. Green triangles up = buy, red triangles down = sell."""
     names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
@@ -208,6 +203,7 @@ def show_chart(df: pd.DataFrame, title: str) -> None:
     st.altair_chart((line_chart + buy_markers + sell_markers).properties(height=450).interactive(),
                     use_container_width=True)
 
+
 def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     """Ratio = top close / bottom close * scale, matched week by week."""
     top = load_index(top_gid)[["Date", "Close"]]
@@ -242,88 +238,9 @@ def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     df["1Y forward ret %"] = (df["Ratio"].shift(-WEEKS_1Y) / df["Ratio"] - 1) * 100
     df["2Y forward ret %"] = (df["Ratio"].shift(-2 * WEEKS_1Y) / df["Ratio"] - 1) * 100
     return df
-# Calculated for every ratio (the signals need them) but not shown on screen.
-HIDDEN_COLS = ["c(x)", "Slope", "Intercept", "Regression line", "Residual", "Residual SD",
-               "Upper channel", "Lower channel", "Ratio - Lower channel", "Upper channel - Ratio"]
-SHOWN_COLS = ["Date", "Ratio", "RSI", "Moving average", "Signal",
-              "1Y forward ret %", "2Y forward ret %"]
+
 
 def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
-    st.subheader(title)
-    try:
-        scale = BUY_RULES[title].get("scale", 100)
-        df = build_ratio(top_gid, bottom_gid, scale)
-    except Exception as e:
-        st.error(f"Could not load {title}: {e}")
-        return
-
-    st.caption(f"Fitted on {len(df)} weeks, {df['Date'].min():%d/%m/%Y} to "
-               f"{df['Date'].max():%d/%m/%Y}  |  Slope {df['Slope'].iloc[0]:.10f}  |  "
-               f"Intercept {df['Intercept'].iloc[0]:.7f}")
-    df["Signal"] = make_signal(df, title)
-    latest = df.iloc[-1]
-    st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
-    rule = BUY_RULES[title]
-    st.caption(f"Buy when RSI < {rule['rsi']} and Ratio - Lower channel < {rule['diff']}. "
-               f"Sell when RSI > {rule['sell_rsi']} and Upper channel - Ratio < {rule['sell_diff']}. "
-               f"Green triangle up = buy week, red triangle down = sell week.")
-    show_chart(df, title)
-
-    num = st.column_config.NumberColumn
-    st.dataframe(
-        df.sort_values("Date", ascending=oldest_first),
-        use_container_width=True,
-        height=700,
-        hide_index=True,
-        column_config={
-            "Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Ratio": num(title, format="%.4f"),
-            "RSI": num(format="%.2f"),
-            "Moving average": num(format="%.2f"),
-            "Slope": num(format="%.10f"),
-            "Intercept": num(format="%.9f"),
-            "Regression line": num(format="%.9f"),
-            "Residual": num(format="%.4f"),
-            "Residual SD": num(format="%.4f"),
-            "Upper channel": num(format="%.9f"),
-            "Lower channel": num(format="%.9f"),
-            "Ratio - Lower channel": num(f"{title} - Lower channel", format="%.4f"),
-            "Upper channel - Ratio": num(f"Upper channel - {title}", format="%.4f"),
-            "1Y forward ret %": num(format="%.2f%%"),
-            "2Y forward ret %": num(format="%.2f%%"),
-        },
-    )
-    st.subheader(title)
-    try:
-        scale = BUY_RULES[title].get("scale", 100)
-        df = build_ratio(top_gid, bottom_gid, scale)
-    except Exception as e:
-        st.error(f"Could not load {title}: {e}")
-        return
-
-    df["Signal"] = make_signal(df, title)
-    latest = df.iloc[-1]
-    st.markdown(f"**Latest signal: {latest['Signal'].upper()}** ({latest['Date']:%d/%m/%Y})")
-    st.caption(f"{len(df)} weeks, {df['Date'].min():%d/%m/%Y} to {df['Date'].max():%d/%m/%Y}  |  "
-               f"Green triangle up = BUY week, red triangle down = SELL week.")
-    show_chart(df, title)
-
-    num = st.column_config.NumberColumn
-    table = df[SHOWN_COLS].assign(Signal=df["Signal"].str.upper())
-    st.dataframe(
-        table.sort_values("Date", ascending=oldest_first),
-        use_container_width=True,
-        height=700,
-        hide_index=True,
-        column_config={
-            "Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Ratio": num(title, format="%.4f"),
-            "RSI": num(format="%.2f"),
-            "Moving average": num(format="%.2f"),
-            "1Y forward ret %": num(format="%.2f%%"),
-            "2Y forward ret %": num(format="%.2f%%"),
-        },
-    )
     st.subheader(title)
     try:
         scale = BUY_RULES[title].get("scale", 100)

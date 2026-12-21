@@ -12,6 +12,8 @@ import nifty_midcap  # noqa: E402
 import nifty_smallcap  # noqa: E402
 import smallcap_gold  # noqa: E402
 import portfolio  # noqa: E402
+import dashboard_copy  # noqa: E402
+import portfolio_copy  # noqa: E402
 
 order = st.radio("Date order", ["Oldest first", "Newest first"], horizontal=True)
 oldest_first = order == "Oldest first"
@@ -28,6 +30,8 @@ PAGES = {
     "Midcap / Gold": midcap_gold,
     "Smallcap / Gold": smallcap_gold,
     "Index Data": index_data,
+    "Signal Dashboard_copy": dashboard_copy,
+    "Portfolio_copy": portfolio_copy,
 }
 
 for tab, page in zip(st.tabs(list(PAGES)), PAGES.values()):

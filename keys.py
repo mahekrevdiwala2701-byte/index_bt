@@ -1,0 +1,2 @@
+API_KEY = "364a9fa9bb7699bdf38212"
+API_SECRET = "Pcdn801#Kq"  

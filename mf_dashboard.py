@@ -96,15 +96,8 @@ def render(oldest_first: bool = True) -> None:
                 format_func=lambda s: "Full history (as in your Excel)" if s == "full"
                 else "Only data known on the date")
             refresh = a3.checkbox("Re-download scheme sheets now", key="mfs_refresh")
-        submitted = st.form_submit_button("▶ Run", type="primary")
+        st.form_submit_button("▶ Run", type="primary")
 
-    # nothing heavy runs until Run is pressed, so the other tabs load instantly
-    if submitted:
-        st.session_state["mfs_ran"] = True
-    if not st.session_state.get("mfs_ran"):
-        st.info("Pick the dates and press **▶ Run**. The first run downloads every scheme's NAV + IR "
-                "(about a minute); after that it is quick.")
-        return
     if start >= end:
         st.error("Start date must be before the end date.")
         return

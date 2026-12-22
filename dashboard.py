@@ -24,7 +24,20 @@ INDICES = ["Nifty", "Midcap", "Smallcap", "Gold"]
 SIGNAL_COLS = [v[0] for v in RATIOS.values()]
 
 # Weight for 1st, 2nd, 3rd, 4th best asset. Must have one number per asset.
-RANK_WEIGHTS = [40, 30, 20, 10]
+# A 0 means that rank is left out: with 50/30/20/0 all 4 assets are ranked every week, the
+# lowest one gets nothing and the top 3 get 50 / 30 / 20. Next week all 4 are ranked again,
+# so a left-out asset comes back as soon as it is no longer last.
+WEIGHT_SCHEMES = {
+    "50 / 30 / 20 (leave out the lowest)": (50, 30, 20, 0),
+    "40 / 30 / 20 / 10": (40, 30, 20, 10),
+}
+RANK_WEIGHTS = next(iter(WEIGHT_SCHEMES.values()))     # default = first scheme above
+
+
+def scheme_text(rank_w=RANK_WEIGHTS) -> str:
+    """'50% / 30% / 20%, lowest left out' or '40% / 30% / 20% / 10%'."""
+    kept = " / ".join(f"{w}%" for w in rank_w if w)
+    return kept + (", lowest left out" if 0 in rank_w else "")
 
 # When two assets have the same score, the one listed first here ranks higher.
 # Change the order if you prefer another asset to win ties.
@@ -47,7 +60,8 @@ def label(signal) -> str:
 
 COLOURS = {"Overweight": "background-color: #bbf7d0; color: #14532d",
            "Moderate": "background-color: #fef08a; color: #713f12",
-           "Underweight": "background-color: #fecaca; color: #7f1d1d"}
+           "Underweight": "background-color: #fecaca; color: #7f1d1d",
+           "Excluded": "background-color: #e2e8f0; color: #475569"}
 SIGNAL_COLOURS = {"BUY": "background-color: #bbf7d0; color: #14532d",
                   "SELL": "background-color: #fecaca; color: #7f1d1d"}
 
@@ -63,22 +77,23 @@ def scores(signals: dict) -> dict:
     return score
 
 
-def rank_weights(score: dict) -> dict:
-    """Rank assets by score and give RANK_WEIGHTS (40/30/20/10) in that order.
-    Assets with the same score are ranked by TIE_ORDER, so the weights are always
-    exactly 40 / 30 / 20 / 10. Returns numbers in %."""
+def rank_weights(score: dict, rank_w=RANK_WEIGHTS) -> dict:
+    """Rank assets by score and give rank_w (e.g. 50/30/20/0) in that order.
+    Assets with the same score are ranked by TIE_ORDER, so the weights always add up to
+    exactly 100. Returns numbers in %."""
     order = sorted(INDICES, key=lambda name: (-score[name], TIE_ORDER.index(name)))
-    return {name: RANK_WEIGHTS[place] for place, name in enumerate(order)}
+    return {name: rank_w[place] for place, name in enumerate(order)}
 
 
-def weights(signals: dict) -> dict:
+def weights(signals: dict, rank_w=RANK_WEIGHTS) -> dict:
     """Label + weight % text for the table."""
-    pct = rank_weights(scores(signals))
+    pct = rank_weights(scores(signals), rank_w)
     equal = 100 / len(INDICES)
     out = {}
     for name in INDICES:
         w = pct[name]
-        label = "Overweight" if w > equal else "Underweight" if w < equal else "Moderate"
+        label = ("Excluded" if w == 0 else "Overweight" if w > equal
+                 else "Underweight" if w < equal else "Moderate")
         out[name] = f"{label} · {round(w, 1):g}%"
     return out
 
@@ -132,7 +147,8 @@ def changed_signals(old: dict, new: dict) -> list:
             for t in new if old.get(t) != new[t]]
 
 
-def weekly_signals(data: dict, start: pd.Timestamp, end: pd.Timestamp = None) -> pd.DataFrame:
+def weekly_signals(data: dict, start: pd.Timestamp, end: pd.Timestamp = None,
+                   rank_w=RANK_WEIGHTS) -> pd.DataFrame:
     """One row per week from the start week to the latest week with data.
 
     Every week the 6 signals are checked. If ANY of them is different from the week before,
@@ -162,7 +178,7 @@ def weekly_signals(data: dict, start: pd.Timestamp, end: pd.Timestamp = None) ->
         else:
             action = ""
         if action:                              # rebalance: new weights from this week's signals
-            held = weights(signals)
+            held = weights(signals, rank_w)
         row.update({"Changed": ", ".join(changes), "Rebalance": action,
                     "_changed": {c.split(":")[0] for c in changes}})
         row.update(held)
@@ -172,41 +188,51 @@ def weekly_signals(data: dict, start: pd.Timestamp, end: pd.Timestamp = None) ->
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def cached_weekly_signals(start: pd.Timestamp) -> pd.DataFrame:
+def cached_weekly_signals(start: pd.Timestamp, end: pd.Timestamp, rank_w: tuple) -> pd.DataFrame:
     """weekly_signals() for the dashboard, kept for 5 minutes so reruns are instant."""
-    return weekly_signals(build_signal_data(), start)
+    return weekly_signals(build_signal_data(), start, end, rank_w)
 
 
 def render(oldest_first: bool = True) -> None:
     st.title("Signal Dashboard")
     st.caption("Each ratio votes: BUY = first index up, second down. SELL = first index down, "
                "second up. Only BUY and SELL count: AVOID weeks are ignored and each ratio keeps its "
-               "last BUY or SELL until the opposite signal appears. Assets are ranked by total votes and get "
-               + " / ".join(f"{w}%" for w in RANK_WEIGHTS)
+               "last BUY or SELL until the opposite signal appears. Assets are ranked by total votes and "
+               "get the weights you pick below (default " + scheme_text() + "; the lowest-ranked "
+               "asset is checked again every week)"
                + ". Equal scores are ranked by TIE_ORDER: " + ", ".join(TIE_ORDER) + ". "
                "The signals are checked every week; if any of them flips (BUY↔SELL), the portfolio "
                "is rebalanced that week.")
 
     with st.form("pick"):
-        c1, c2 = st.columns([1, 2])
+        c1, c2, c4, c3 = st.columns([1, 1, 1.4, 1.2])
         chosen = c1.date_input("From date", value=date(2018, 4, 1), min_value=date(2008, 1, 1),
                                max_value=date.today(), format="DD/MM/YYYY")
-        only_rebal = c2.checkbox("Show only rebalance weeks", value=False,
+        until = c2.date_input("End date", value=date.today(), min_value=date(2008, 1, 1),
+                              max_value=date.today(), format="DD/MM/YYYY",
+                              help="Last week to show. Defaults to the latest week.")
+        scheme = c4.selectbox("Weights", list(WEIGHT_SCHEMES), index=0,
+                              help="Weight for the 1st, 2nd, 3rd and 4th ranked asset.")
+        only_rebal = c3.checkbox("Show only rebalance weeks", value=False,
                                  help="Hide weeks where none of the 6 signals changed.")
         submitted = st.form_submit_button("Submit")
 
     # remember the last submit, so the table stays on screen when anything else on the
     # page (another tab, the date-order switch) makes Streamlit rerun the script
     if submitted:
-        st.session_state["dash_pick"] = (chosen, only_rebal)
+        st.session_state["dash_pick"] = (chosen, until, scheme, only_rebal)
     if "dash_pick" not in st.session_state:
         st.info("Pick a date and press Submit to see the signals for every week.")
         return
-    chosen, only_rebal = st.session_state["dash_pick"]
+    chosen, until, scheme, only_rebal = st.session_state["dash_pick"]
+    if until < chosen:
+        st.warning("End date must be on or after the From date.")
+        return
 
     try:
         with st.spinner("Loading signals and checking every week..."):
-            result = cached_weekly_signals(pd.Timestamp(chosen))
+            result = cached_weekly_signals(pd.Timestamp(chosen), pd.Timestamp(until),
+                                           WEIGHT_SCHEMES[scheme])
     except Exception as e:
         st.error(f"Could not build the weekly table: {type(e).__name__}: {e}")
         return

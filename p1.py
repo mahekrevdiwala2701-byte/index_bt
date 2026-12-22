@@ -1,9 +1,6 @@
-"""Weekly candles (TradingView style) for Nifty Midcap 100 and Nifty Smallcap 100.
+"""Weekly candles for Nifty Midcap 100 and Nifty Smallcap 100.
 
 Run:  python p1.py     (same command for the first run and every refresh)
-
-Files created in the "data" folder next to this script:
-  nifty_midcap100_weekly.csv   nifty_smallcap100_weekly.csv   latest_close.csv
 """
 import csv
 import time
@@ -12,19 +9,12 @@ from pathlib import Path
 
 import requests
 
-API_KEY = "364a9fa9bb7699bdf38212"
-API_SECRET = "Pcdn801#Kq"
+from keys import API_KEY, API_SECRET
 
 BASE = "https://mtrade.arhamshare.com/apimarketdata"
 DATA = Path(__file__).resolve().parent / "data"
-START = date(2023, 5, 2)  # 2 May 2023
-
-BASE = "https://mtrade.arhamshare.com/apimarketdata"
-DATA = Path(__file__).resolve().parent / "data"
-START = date(2023, 5, 2)  # 2 May 2023
-# "calendar": one week = Monday to Sunday, using only the days the market traded
-# "5days":    one week = every 5 trading days, counted from START
-WEEK_BY = "calendar"
+START = date(2023, 5, 2)  # used only if there is no CSV yet
+DATE_FMT = "%d-%m-%Y"
 # file name -> names the index may have on the server
 INDICES = {
     "nifty_midcap100": ["NIFTY MIDCAP 100"],
@@ -106,7 +96,7 @@ def daily_bars(token, instrument_id, start, end):
 
     days = {}
     for b in sorted(bars, key=lambda b: int(b[0])):
-        d = datetime.fromtimestamp(int(b[0]), timezone.utc).date().isoformat()
+        d = datetime.fromtimestamp(int(b[0]), timezone.utc).date()
         o, h, l, c = (float(x) for x in b[1:5])
         if d not in days:
             days[d] = {"date": d, "open": o, "high": h, "low": l, "close": c}
@@ -116,34 +106,49 @@ def daily_bars(token, instrument_id, start, end):
     return days
 
 
-def save(path, fields, rows):
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-    tmp.replace(path)
+def make_weekly(days):
+    """Monday-Sunday weeks, dated by the week's first trading day."""
+    weeks = {}
+    for d in sorted(days):
+        bar = days[d]
+        key = d.isocalendar()[:2]  # (year, week number)
+        if key not in weeks:
+            weeks[key] = dict(bar)
+        else:
+            w = weeks[key]
+            w.update(high=max(w["high"], bar["high"]),
+                     low=min(w["low"], bar["low"]), close=bar["close"])
+    return list(weeks.values())
+
+
+def parse_date(text):
+    for fmt in (DATE_FMT, "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text.strip(), fmt).date()
+        except ValueError:
+            pass
+    raise RuntimeError(f"Unknown date format: {text}")
 
 
 def read_weekly(path):
     if not path.exists():
         return []
-    with path.open(newline="") as f:
-        return list(csv.DictReader(f))
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        rows = [{k.strip().lower(): v for k, v in r.items()} for r in csv.DictReader(f)]
+    rows = [r for r in rows if r["date"]]
+    for r in rows:
+        r["date"] = parse_date(r["date"])
+    return sorted(rows, key=lambda r: r["date"])
 
 
-def make_weekly(rows):
-    """Monday-Friday weeks, dated by the week's first trading day."""
-    weeks = {}
-    for d in sorted(rows):
-        o, h, l, c = (float(rows[d][k]) for k in ("open", "high", "low", "close"))
-        key = date.fromisoformat(d).isocalendar()[:2]  # (year, week number)
-        if key not in weeks:
-            weeks[key] = {"date": d, "open": o, "high": h, "low": l, "close": c}
-        else:
-            w = weeks[key]
-            w.update(high=max(w["high"], h), low=min(w["low"], l), close=c)
-    return list(weeks.values())
+def save(path, rows):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({**r, "date": r["date"].strftime(DATE_FMT)})
+    tmp.replace(path)
 
 
 def main():
@@ -158,21 +163,20 @@ def main():
     for filename, names in INDICES.items():
         path = DATA / f"{filename}_weekly.csv"
         old = read_weekly(path)
-        # continue from the last saved week; full download only if there is no file
-        first = date.fromisoformat(old[-1]["date"]) if old else START
+        first = old[-1]["date"] if old else START
 
-        print(f"Downloading {filename} from {first} ...", flush=True)
+        print(f"Downloading {filename} from {first} to {end} ...", flush=True)
         bars = daily_bars(token, find_id(token, names), first, end)
-        rows = {d: bar for d, bar in bars.items()
-                if first.isoformat() <= d <= end.isoformat()}
-        if not rows:
+        days = {d: bar for d, bar in bars.items() if first <= d <= end}
+        if not days:
             print("  No data returned, file not changed")
             continue
 
-        kept = [r for r in old if r["date"] < first.isoformat()]
-        new = make_weekly(rows)
-        save(path, FIELDS, kept + new)
-        print(f"  Latest close {new[-1]['close']} on {max(rows)}")
+        kept = [r for r in old if r["date"] < first]
+        new = make_weekly(days)
+        save(path, kept + new)
+        print(f"  Rows: {len(old)} before, {len(kept) + len(new)} now. "
+              f"Latest close {new[-1]['close']}, data up to {max(days)}")
 
     print(f"Done. Files are in {DATA}")
 

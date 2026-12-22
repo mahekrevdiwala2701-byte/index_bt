@@ -1,4 +1,11 @@
-"""NAV history of Regular Growth Large, Mid and Small Cap funds."""
+"""Daily job: download the NAV history of Regular Growth Large, Mid and Small Cap funds,
+then calculate their information ratio (IR).
+
+Run:  python p2.py     (once a day; ir_store.py must be in the same folder)
+
+NAVs -> data_regular/<Category>/<scheme> (<code>).csv
+IR   -> data_ir/<Category>/<scheme> (<code>).csv  and  data_ir/ir_summary.csv
+"""
 import csv
 import re
 import time
@@ -6,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 
 import requests
+
+import ir_store
 
 LIST_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"  # today's scheme list
 HISTORY_URL = "https://api.mfapi.in/mf/{}"                   # full NAV history
@@ -15,6 +24,19 @@ CATEGORIES = {"Equity Scheme - Large Cap Fund": "Large Cap",
               "Equity Scheme - Small Cap Fund": "Small Cap"}
 SKIP_WORDS = ("direct", "idcw", "dividend", "bonus",
               "income distribution", "payout", "reinvest")
+
+
+# funds the name filter misses: AMFI codes taken from your IR sheets
+EXTRA = {
+    "Large Cap": {"Axis": "112277", "Canara Robeco": "113221", "HSBC": "101594",
+                  "Invesco India": "112098", "Mirae Asset": "107578", "Sundaram": "148504"},
+    "Mid Cap": {"Bandhan": "150402", "Canara Robeco": "150816", "HSBC": "151034",
+                "ICICI Prudential": "102528", "Invesco India": "105503", "Kotak": "104908",
+                "Mirae Asset": "147479"},
+    "Small Cap": {"Axis": "125350", "Canara Robeco": "146127", "HSBC": "151133",
+                  "ICICI Prudential": "106823", "Invesco India": "145139",
+                  "Mirae Asset": "153198", "UTI": "148617"},
+}
 
 
 def get(url):
@@ -60,13 +82,21 @@ def main():
     schemes = find_schemes()
     if not schemes:
         raise RuntimeError("No schemes found, files not changed")
+    found = {code for _, code, _ in schemes}
+    for category, funds in EXTRA.items():
+        for amc, code in funds.items():
+            if code not in found:
+                schemes.append((category, code, f"{amc} {category} Fund"))
     print(f"{len(schemes)} schemes found", flush=True)
 
     results, failed = [], []
     for n, (category, code, name) in enumerate(schemes, 1):
         print(f"{n}/{len(schemes)} {name}", flush=True)
         try:
-            data = get(HISTORY_URL.format(code)).json()["data"]
+            reply = get(HISTORY_URL.format(code)).json()
+            data = reply["data"]
+            if code in EXTRA[category].values():  # show the real name, to check the code
+                print(f"  {code} = {reply.get('meta', {}).get('scheme_name')}")
             rows = sorted(
                 [datetime.strptime(d["date"], "%d-%m-%Y").date().isoformat(), d["nav"]]
                 for d in data)
@@ -84,11 +114,19 @@ def main():
         folder = DATA / category
         folder.mkdir(parents=True, exist_ok=True)
         safe = re.sub(r'[<>:"/\\|?*]+', " ", name).strip()
-        write(folder / f"{safe} ({code}).csv", ["Date", "NAV"], rows)
+        path = folder / f"{safe} ({code}).csv"
+        write(path, ["Date", "NAV"], rows)
+        for old in folder.glob(f"*({code}).csv"):  # the fund was renamed: keep one file per code
+            if old.name.lower() != path.name.lower():
+                old.unlink()
 
     print(f"Done. {len(results)} files saved in {DATA}")
     if failed:
         print(f"{len(failed)} failed, their old files are unchanged: {failed}")
+
+    print("Calculating IR...", flush=True)
+    ir_store.main()
+    if failed:
         raise SystemExit(1)
 
 

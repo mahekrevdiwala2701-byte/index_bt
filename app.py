@@ -14,6 +14,7 @@ import smallcap_gold  # noqa: E402
 import portfolio  # noqa: E402
 import dashboard_copy  # noqa: E402
 import portfolio_copy  # noqa: E402
+import mf_rank  # noqa: E402
 
 order = st.radio("Date order", ["Oldest first", "Newest first"], horizontal=True)
 oldest_first = order == "Oldest first"
@@ -23,6 +24,7 @@ PAGES = {
     # above and put  "MF Strategy": mf_dashboard,  back as the first line in this dict.
     "Signal Dashboard": dashboard,
     "Portfolio": portfolio,
+    "MF Daily Rank": mf_rank,
     "Midcap / Smallcap": midcap_smallcap,
     "Nifty / Nifty Midcap": nifty_midcap,
     "Nifty / Nifty Smallcap": nifty_smallcap,

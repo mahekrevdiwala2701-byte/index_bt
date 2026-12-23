@@ -14,6 +14,7 @@ from pathlib import Path
 
 import requests
 
+import download_tri
 import ir_store
 
 LIST_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"  # today's scheme list
@@ -123,6 +124,13 @@ def main():
     print(f"Done. {len(results)} files saved in {DATA}")
     if failed:
         print(f"{len(failed)} failed, their old files are unchanged: {failed}")
+
+    print("Updating TRI benchmarks...", flush=True)
+    try:
+        download_tri.main()
+    except Exception as e:  # IR is still calculated with the TRI already saved
+        print(f"TRI update failed: {e}")
+        failed.append("TRI benchmarks")
 
     print("Calculating IR...", flush=True)
     ir_store.main()

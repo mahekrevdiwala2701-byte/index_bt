@@ -11,6 +11,7 @@ one of the 4 assets the portfolio can hold.
 """
 
 from datetime import date
+from pathlib import Path
 
 import altair as alt
 import numpy as np
@@ -25,12 +26,8 @@ from dashboard import (INDICES, RANK_WEIGHTS, WEIGHT_SCHEMES, scheme_text, RATIO
 ASSET_GIDS = {"Nifty": LARGECAP_GID, "Midcap": MIDCAP_GID,
               "Smallcap": SMALLCAP_GID, "Gold": GOLD_GID}
 
-# Nifty 500 TRI lives in its own Google Sheet: no header row, column A = date (01-Jan-08),
-# column B = index value. The sheet must be shared as "Anyone with the link can view".
-TRI_SHEET_ID = "1hxPdEWbwydg7pj9bWj3-9qC_oukSCBEmwVo2qvbAF3I"
-TRI_GID = 0
-TRI_URL = (f"https://docs.google.com/spreadsheets/d/{TRI_SHEET_ID}/export"
-           f"?format=csv&gid={TRI_GID}")
+# Nifty 500 TRI, saved by download_tri.py (columns Date, TRI)
+TRI_FILE = Path(__file__).resolve().parent / "data" / "nifty500_tri.csv"
 TRI_NAME = "Nifty 500 TRI buy & hold"
 
 # rebalance every N months (0 = every week).
@@ -90,11 +87,9 @@ def load_prices() -> pd.DataFrame:
 def load_tri():
     """Weekly closes of Nifty 500 TRI, indexed by week period. Returns (series, error)."""
     try:
-        d = pd.read_csv(TRI_URL, header=None, usecols=[0, 1], names=["Date", "Close"])
-        d["Date"] = pd.to_datetime(d["Date"].astype(str).str.strip(), format="%d-%b-%y",
-                                   errors="coerce")
-        d["Close"] = pd.to_numeric(d["Close"].astype(str).str.replace(",", ""),
-                                   errors="coerce")
+        d = pd.read_csv(TRI_FILE).rename(columns={"TRI": "Close"})
+        d["Date"] = pd.to_datetime(d["Date"], format="%Y-%m-%d", errors="coerce")
+        d["Close"] = pd.to_numeric(d["Close"], errors="coerce")
         d = d.dropna().sort_values("Date")
         if d.empty:
             raise ValueError("no valid date / value rows found")
@@ -454,9 +449,7 @@ def render(oldest_first: bool = True) -> None:
                                 "ranked again on every check, so it can come back.")
     rank_w = WEIGHT_SCHEMES[scheme]
     if tri is None:
-        st.warning(f"Nifty 500 TRI could not be loaded: {tri_err}. Check that the sheet is "
-                   "shared as 'Anyone with the link can view' and that TRI_SHEET_ID / TRI_GID "
-                   "in portfolio.py are right.")
+        st.warning(f"Nifty 500 TRI could not be loaded: {tri_err}. Run download_tri.py.")
 
     bars = rebalance_bars(prices["Date"], pd.Timestamp(start), FREQ[freq])
     targets, table = build_targets(data, prices, bars, lag,

@@ -9,47 +9,32 @@ Same method as the IR Google Sheets. For each date, with window = same date one 
   TE     = SQRT(STDEV.P(growth difference over the window)) x 252
   Excess = (fund 1Y return - index 1Y return) x 100
   IR     = Excess / TE x 100
-Index: Large Cap -> LargeCap_DailyData, Mid Cap -> Midcap_DailyData, Small Cap -> Smallcap_DailyData
-(the sheets that column C of the IR workbooks reads). Dates without an index close are left out.
+Index (Total Return Index, from data/, written by download_tri.py):
+Large Cap -> Nifty 100 TRI, Mid Cap -> Nifty Midcap 100 TRI, Small Cap -> Nifty Smallcap 100 TRI.
+Dates without an index close are left out.
 
 Input : data_regular/<Category>/<scheme> (<AMFI code>).csv    (written by p2.py)
 Output: data_ir/<Category>/<scheme> (<AMFI code>).csv        one row per date
         data_ir/ir_summary.csv                               latest IR, average IR, SD of IR per scheme
 """
-import csv
-import io
 import re
-import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
 
 ROOT = Path(__file__).resolve().parent
 NAV_DIR = ROOT / "data_regular"
 IR_DIR = ROOT / "data_ir"
-SHEET_URL = "https://docs.google.com/spreadsheets/d/{}/export?format=csv"
+TRI_DIR = ROOT / "data"
 
-# category -> (sheet id, date column, close column, date formats used in the sheet)
+# category -> benchmark TRI file
 BENCHMARKS = {
-    "Large Cap": ("1EHVn5f1isy3SjP4NF_MdZ-IG5NCNXRMSju8a3Sn27ic", 1, 2, ("%d-%b-%y", "%d-%b-%Y")),
-    "Mid Cap": ("1By1KN8wLjiL84tEp7_XinAWGAAXExABYBLsJz5TiB-s", 0, 1, ("%m/%d/%Y",)),
-    "Small Cap": ("1xwzl_75YssaiWQXJy8S24XOINThnnorSTU5tsZX48Bo", 0, 1, ("%m/%d/%Y",)),
+    "Large Cap": "nifty100_tri.csv",
+    "Mid Cap": "midcap100_tri.csv",
+    "Small Cap": "smallcap100_tri.csv",
 }
 COLUMNS = ["NAV", "Index", "TE", "Fund return 1Y", "Index return 1Y", "Excess %", "IR"]
-
-
-def get(url: str) -> requests.Response:
-    for attempt in range(3):
-        try:
-            r = requests.get(url, timeout=120)
-            r.raise_for_status()
-            return r
-        except requests.RequestException:
-            if attempt == 2:
-                raise
-            time.sleep(5)
 
 
 def scheme_code(name: str):
@@ -58,25 +43,14 @@ def scheme_code(name: str):
 
 
 def load_benchmark(category: str) -> pd.Series:
-    sheet_id, date_col, close_col, formats = BENCHMARKS[category]
-    rows = list(csv.reader(io.StringIO(get(SHEET_URL.format(sheet_id)).content.decode("utf-8-sig"))))
-    rows = [(r[date_col].strip(), r[close_col].replace(",", "").strip())
-            for r in rows if len(r) > max(date_col, close_col)]
-    d = pd.DataFrame(rows, columns=["Date", "Close"])
-    d["Close"] = pd.to_numeric(d["Close"], errors="coerce")
-    d = d[d["Close"] > 0]                                    # leaves only the price rows
-    dates = pd.Series(pd.NaT, index=d.index, dtype="datetime64[ns]")
-    for fmt in formats:
-        dates = dates.fillna(pd.to_datetime(d["Date"], format=fmt, errors="coerce"))
-    if dates.isna().sum() > 5:
-        raise ValueError(f"{category} index sheet: {dates.isna().sum()} dates could not be read, "
-                         f"e.g. {d['Date'][dates.isna()].iloc[0]!r}")
-    s = pd.Series(d["Close"].to_numpy(), index=pd.DatetimeIndex(dates))
-    s = s[s.index.notna()]
+    path = TRI_DIR / BENCHMARKS[category]
+    d = pd.read_csv(path)
+    s = pd.Series(pd.to_numeric(d["TRI"], errors="coerce").to_numpy(),
+                  index=pd.to_datetime(d["Date"], format="%Y-%m-%d"))
+    s = s[s > 0]
     s = s[~s.index.duplicated(keep="last")].sort_index()
     if len(s) < 1000:
-        raise ValueError(f"{category} index sheet: only {len(s)} valid rows. "
-                         "Check its columns, date format and link sharing.")
+        raise ValueError(f"{path.name}: only {len(s)} valid rows. Run download_tri.py")
     return s
 
 

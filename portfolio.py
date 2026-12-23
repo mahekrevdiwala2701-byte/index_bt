@@ -445,8 +445,9 @@ def render(oldest_first: bool = True) -> None:
     shown = c8.multiselect("Compare with", options, default=default, key="pf_bench")
     scheme = c10.selectbox("Weights", list(WEIGHT_SCHEMES), index=0, key="pf_scheme",
                            help="Weight for the 1st, 2nd, 3rd and 4th ranked asset. "
-                                "With 50/30/20 the lowest-ranked asset gets nothing; all 4 are "
-                                "ranked again on every check, so it can come back.")
+                                "With 50/30/20 the lowest-ranked asset gets nothing, and with "
+                                "65/35 the lowest two get nothing; all 4 are ranked again on "
+                                "every check, so they can come back.")
     rank_w = WEIGHT_SCHEMES[scheme]
     if tri is None:
         st.warning(f"Nifty 500 TRI could not be loaded: {tri_err}. Run download_tri.py.")
@@ -630,8 +631,8 @@ def render(oldest_first: bool = True) -> None:
             "- **Costs** are the percentage you set, charged on every rupee bought or sold, "
             "including the first purchase.\n"
             "- **Ties** (equal vote scores) are ranked by `TIE_ORDER` in dashboard.py, so the "
-            "weights always add up to exactly 100 (and exactly one asset is left out with "
-            "50 / 30 / 20). The order is arbitrary, so it "
+            "weights always add up to exactly 100 (one asset is left out with "
+            "50 / 30 / 20, two with 65 / 35). The order is arbitrary, so it "
             "decides who gets the bigger slice whenever scores are equal.\n"
             "- **Not advice.** This replays past data. It does not predict what will happen.")
 

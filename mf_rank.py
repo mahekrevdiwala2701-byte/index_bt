@@ -28,6 +28,7 @@ BENCH_NAME = {"Large Cap": "Nifty 100 TRI", "Mid Cap": "Nifty Midcap 100 TRI",
               "Small Cap": "Nifty Smallcap 100 TRI"}
 RANK_LEVELS = [1.0, 2.0, 3.0]     # BUY levels: scheme's own mean - k SD
 FWD_YEARS = (1, 2)                # forward returns
+DATE_FMT = r"dd\/mm\/yyyy"        # Excel date format; "\/" keeps the slash whatever the PC's region is
 STALE_DAYS = 10                   # skip a scheme whose last IR is older than this
 WHOLE, KNOWN = "Whole history", "Only data up to that date"
 
@@ -193,7 +194,7 @@ def to_excel(summary, buys, df, categories, progress=None) -> bytes:
     sheets = [("Summary", summary), ("BUY signals", buys)]
     sheets += [(f"{SHORT[c]} daily", df[df["Category"] == c]) for c in categories]
     bio = io.BytesIO()
-    with pd.ExcelWriter(bio, engine="xlsxwriter", date_format="dd-mm-yyyy") as xw:
+    with pd.ExcelWriter(bio, engine="xlsxwriter", date_format=DATE_FMT, datetime_format=DATE_FMT) as xw:
         percent = xw.book.add_format({"num_format": "0.00%"})
         for n, (name, t) in enumerate(sheets):
             if progress:

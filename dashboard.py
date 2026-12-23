@@ -27,17 +27,20 @@ SIGNAL_COLS = [v[0] for v in RATIOS.values()]
 # A 0 means that rank is left out: with 50/30/20/0 all 4 assets are ranked every week, the
 # lowest one gets nothing and the top 3 get 50 / 30 / 20. Next week all 4 are ranked again,
 # so a left-out asset comes back as soon as it is no longer last.
+# 65/35/0/0 works the same way, but only the top 2 are held and the lowest 2 are left out.
 WEIGHT_SCHEMES = {
     "50 / 30 / 20 (leave out the lowest)": (50, 30, 20, 0),
     "40 / 30 / 20 / 10": (40, 30, 20, 10),
+    "65 / 35 (top 2 only)": (65, 35, 0, 0),
 }
 RANK_WEIGHTS = next(iter(WEIGHT_SCHEMES.values()))     # default = first scheme above
 
 
 def scheme_text(rank_w=RANK_WEIGHTS) -> str:
-    """'50% / 30% / 20%, lowest left out' or '40% / 30% / 20% / 10%'."""
+    """'50% / 30% / 20%, lowest left out', '65% / 35%, lowest 2 left out' or '40% / 30% / 20% / 10%'."""
     kept = " / ".join(f"{w}%" for w in rank_w if w)
-    return kept + (", lowest left out" if 0 in rank_w else "")
+    out = rank_w.count(0)
+    return kept + (", lowest left out" if out == 1 else f", lowest {out} left out" if out else "")
 
 # When two assets have the same score, the one listed first here ranks higher.
 # Change the order if you prefer another asset to win ties.
@@ -212,7 +215,8 @@ def render(oldest_first: bool = True) -> None:
                               max_value=date.today(), format="DD/MM/YYYY",
                               help="Last week to show. Defaults to the latest week.")
         scheme = c4.selectbox("Weights", list(WEIGHT_SCHEMES), index=0,
-                              help="Weight for the 1st, 2nd, 3rd and 4th ranked asset.")
+                              help="Weight for the 1st, 2nd, 3rd and 4th ranked asset. "
+                                   "65 / 35 holds only the top 2.")
         only_rebal = c3.checkbox("Show only rebalance weeks", value=False,
                                  help="Hide weeks where none of the 6 signals changed.")
         submitted = st.form_submit_button("Submit")

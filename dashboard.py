@@ -114,10 +114,10 @@ def _next_week(day: pd.Timestamp) -> pd.Timestamp:
     return day.to_period("W").start_time + pd.Timedelta(days=7)
 
 
-def signal_on(df: pd.DataFrame, day: pd.Timestamp):
+def signal_on(df: pd.DataFrame, day: pd.Timestamp, next_week: pd.Timestamp = None):
     """Held signal (last BUY or SELL) for the week containing the day, or None if that data
     is missing. df is sorted by Date, so a binary search finds the row fast."""
-    n = int(df["Date"].searchsorted(_next_week(day), side="left"))
+    n = int(df["Date"].searchsorted(_next_week(day) if next_week is None else next_week, side="left"))
     if n == 0 or (day - df["Date"].iloc[n - 1]).days > 10:
         return None
     return df["Held"].iloc[n - 1]
@@ -139,7 +139,8 @@ def build_signal_data() -> dict:
 
 def signals_for(data: dict, day: pd.Timestamp):
     """The 6 held signals (BUY or SELL only) for a date, and the date they are for."""
-    return {title: signal_on(df, day) for title, df in data.items()}, day
+    after = _next_week(day)
+    return {title: signal_on(df, day, after) for title, df in data.items()}, day
 
 
 def changed_signals(old: dict, new: dict) -> list:

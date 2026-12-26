@@ -10,6 +10,7 @@ Rules
 Gold has no scheme data in this project, so gold is held as GOLDBEES and rule 5 does not apply to it.
 """
 import io
+import time
 from datetime import date
 
 import altair as alt
@@ -24,6 +25,7 @@ from portfolio import (FREQ, TRI_FILE, build_targets, drawdown, inr, load_prices
 
 CATEGORY = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap"}
 GOLD = "GOLDBEES"
+HISTORY_START = mf_zone.FIRST_DAY.date()       # 01/01/2018: the history on this page is fixed from here to the last date
 MAX_AGE = pd.DateOffset(years=1)
 INDEX_TRI = {"Nifty": "nifty100_tri.csv", "Midcap": "midcap100_tri.csv", "Smallcap": "smallcap100_tri.csv"}
 INDEX_ONLY = "Index only (same signals)"
@@ -186,22 +188,37 @@ def line_chart(curves: dict, title: str, fmt: str) -> None:
     ).properties(height=340).interactive(), use_container_width=True)
 
 
+@st.cache_data(ttl=3600, show_spinner="Loading index prices and signals...")
+def index_inputs() -> tuple:
+    """(weekly prices, signals, load number). Kept for an hour, so changing a date does not download the
+    Google Sheets again. The load number tells targets_for when newer data came in."""
+    return load_prices(), signal_data(), time.time_ns()
+
+
+@st.cache_data(show_spinner=False, max_entries=100)
+def targets_for(start, end, lag: int, rank_w: tuple, load_no: int, _prices, _data) -> tuple:
+    """Signal weights between two dates. _prices = weekly prices up to the end date."""
+    prices, data = _prices, _data
+    bars = rebalance_bars(prices["Date"], pd.Timestamp(start), FREQ[next(iter(FREQ))])
+    return build_targets(data, prices, bars, lag, only_on_change=True, rank_w=rank_w)
+
+
 @st.fragment                                    # a click here does not rerun the other tabs
 def render(oldest_first: bool = True) -> None:
     st.title("MF Portfolio")
     st.caption("Same signals and weights as the Portfolio page, invested in the scheme picked from the zone "
                f"pivots. Default weights: {scheme_text()}.")
     try:
-        prices, data = load_prices(), signal_data()
+        prices, data, load_no = index_inputs()
     except Exception as e:                                       # noqa: BLE001
         st.error(f"Could not load the index data: {e}")
         return
     last = prices["Date"].iloc[-1].date()
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    start = c1.date_input("Start date", date(2018, 4, 1), min_value=date(2009, 1, 1), max_value=last,
+    start = c1.date_input("Start date", date(2018, 4, 1), min_value=HISTORY_START, max_value=last,
                           format="DD/MM/YYYY", key="mfp_start")
-    end = c2.date_input("End date", last, min_value=date(2009, 1, 1), max_value=last,
+    end = c2.date_input("End date", last, min_value=HISTORY_START, max_value=last,
                         format="DD/MM/YYYY", key="mfp_end")
     amount = c3.number_input("Amount invested (₹)", min_value=1000, value=100000, step=10000, key="mfp_amount")
     rank_w = WEIGHT_SCHEMES[c4.selectbox("Weights", list(WEIGHT_SCHEMES), key="mfp_scheme")]
@@ -225,8 +242,7 @@ def render(oldest_first: bool = True) -> None:
             return
 
     prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
-    bars = rebalance_bars(prices["Date"], pd.Timestamp(start), FREQ[next(iter(FREQ))])
-    targets, table = build_targets(data, prices, bars, lag, only_on_change=True, rank_w=rank_w)
+    targets, table = targets_for(start, end, lag, rank_w, load_no, prices, data)
     if not targets or len(prices) - min(targets) < 8:
         st.warning("Not enough weeks with all 6 signals between these dates.")
         return

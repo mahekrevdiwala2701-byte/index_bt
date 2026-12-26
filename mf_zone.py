@@ -23,9 +23,11 @@ import pandas as pd
 import streamlit as st
 
 import mf_rank
+import mf_store
+from mf_store import EXCESS1, EXCESS2
 
 ROOT = Path(__file__).resolve().parent
-AUM_FILE = ROOT / "data" / "latest_aum.csv"
+AUM_FILE = ROOT / "data" / "Latest_AUM.csv"
 CATEGORIES = mf_rank.CATEGORIES
 FIRST_DAY = pd.Timestamp("2018-01-01")          # default From date, same as the Google Sheets
 
@@ -39,8 +41,6 @@ TOTAL = "Grand Total"
 
 WHOLE = "Selected dates (Start date to End date)"
 KNOWN = "Only what was known on that day"
-
-EXCESS1, EXCESS2 = "Scheme − Bench 1Y", "Scheme − Bench 2Y"
 
 
 # ---------------------------------------------------------------- data
@@ -56,6 +56,11 @@ def plain_name(name: str) -> str:
 
 
 def load_aum() -> pd.DataFrame:
+    return _aum(data_stamp())
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _aum(stamp: tuple) -> pd.DataFrame:
     """Columns AUM and AUM date, indexed by (category, scheme name used by mf_rank).
     Matched by scheme code; a row without a code is matched by category and name."""
     aum = pd.read_csv(AUM_FILE, dtype={"Scheme Code": str})
@@ -74,53 +79,43 @@ def load_aum() -> pd.DataFrame:
     return out.set_index(["Category", "Scheme"]).sort_index()
 
 
-def no_repeats(s: pd.Series) -> pd.Series:
-    return s[~s.index.duplicated(keep="last")]
+class Daily:
+    """The saved daily table of one category, indexed so that any dates can be picked out fast.
+    Shared by every page and session: never change it in place."""
+
+    def __init__(self, table: pd.DataFrame):
+        self.table = table
+        dates = table["Date"].to_numpy()
+        self.by_date = np.argsort(dates, kind="stable")
+        self.sorted_dates = dates[self.by_date]
+        # days with a 1-year result, and one number per year + month + scheme to group them by
+        self.scored = table[table[EXCESS1].notna()].reset_index(drop=True)
+        self.schemes = np.array(sorted(table["Scheme"].unique()), dtype=object)
+        code = pd.Index(self.schemes).get_indexer(self.scored["Scheme"])
+        day = self.scored["Date"].dt
+        self.group = ((day.year * 12 + day.month - 1).to_numpy(np.int64) * len(self.schemes) + code)
+
+    def latest(self, day: pd.Timestamp) -> pd.DataFrame:
+        """Last row of every scheme on / before the day, if it is not older than STALE_DAYS."""
+        after = (day - pd.Timedelta(days=mf_rank.STALE_DAYS)).to_datetime64()
+        lo, hi = (np.searchsorted(self.sorted_dates, x, side="right") for x in (after, day.to_datetime64()))
+        return self.table.iloc[np.sort(self.by_date[lo:hi])].drop_duplicates("Scheme", keep="last")
 
 
-@st.cache_data(show_spinner="Reading IR and NAV of every scheme (only slow the first time)...")
-def category_data(category: str, stamp: tuple) -> tuple:
-    """(IR, NAV, index closes) of a category, without repeated dates."""
-    irs, navs, bench = mf_rank.load_category(category)
-    return {n: no_repeats(v) for n, v in irs.items()}, {n: no_repeats(v) for n, v in navs.items()}, bench
+@st.cache_resource(show_spinner="Opening the saved MF history (slow only after new data arrives)...", max_entries=1)
+def history(stamp: tuple) -> dict:
+    """{category: {"whole": Daily, "known": Daily, "nav": {scheme: NAV}}}"""
+    return {c: {"whole": Daily(t["whole"]), "known": Daily(t["known"]),
+                "nav": {n: t["nav"][n].dropna() for n in t["nav"]}}
+            for c, t in mf_store.load().items()}
 
 
-def ir_and_sigma(v: pd.Series, days: pd.DatetimeIndex, known_then: bool) -> pd.DataFrame:
-    """Same IR and sigma as mf_rank.scheme_rows, without its slow day-by-day BUY signal loop."""
-    sd = v.expanding(min_periods=2).std() if known_then else pd.Series(v.std(), index=v.index)
-    pos = np.searchsorted(v.index.values, days.values, side="right") - 1
-    last = np.clip(pos, 0, None)
-    fresh = (pos >= 0) & ((days.values - v.index.values[last]) <= np.timedelta64(mf_rank.STALE_DAYS, "D"))
-    out = pd.DataFrame({"IR": v.to_numpy(float)[last], "Sigma": sd.to_numpy(float)[last]}, index=days)
-    return out[fresh & (out["Sigma"].to_numpy() > 0)]
-
-
-@st.cache_data(show_spinner="Preparing daily observations...")
-def daily_table(category: str, known_then: bool, stamp: tuple) -> pd.DataFrame:
-    """Date, Scheme, IR, sigma, excess return over the next 1 / 2 years, on every weekday."""
-    irs, navs, bench = category_data(category, stamp)
-    end = max(v.index[-1] for v in irs.values() if len(v))
-    days = pd.bdate_range("2007-04-02", end)
-    bench_ret = {y: mf_rank.forward_returns(bench, days, y)[1] for y in (1, 2)}
-    parts = []
-    for name, v in irs.items():
-        nav = navs[name]
-        if len(v) < 2:
-            continue
-        r = ir_and_sigma(v, days, known_then)
-        if r.empty:
-            continue
-        pos = days.get_indexer(r.index)
-        d = pd.DataFrame({"Date": r.index, "Scheme": name, "IR": r["IR"].to_numpy(),
-                          "Sigma": r["Sigma"].to_numpy()})
-        for y, col in ((1, EXCESS1), (2, EXCESS2)):
-            d[col] = mf_rank.forward_returns(nav, r.index, y)[1] - bench_ret[y][pos]
-        parts.append(d)
-    return pd.concat(parts, ignore_index=True)
+def daily(category: str, known_then: bool, stamp: tuple) -> Daily:
+    return history(stamp)[category][mf_store.BASES[known_then]]
 
 
 def nav_series(category: str, stamp: tuple) -> dict:
-    return category_data(category, stamp)[1]
+    return history(stamp)[category]["nav"]
 
 
 # ---------------------------------------------------------------- pivots
@@ -133,16 +128,22 @@ def add_zone(t: pd.DataFrame) -> pd.DataFrame:
     return t
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=200)
 def pivot1(category: str, known_then: bool, stamp: tuple, span: tuple = ()) -> pd.DataFrame:
     """One row per year, month and scheme, from the days inside span = (from date, to date). Days without a 1-year result yet are left out, as in the sheets."""
-    d = daily_table(category, known_then, stamp).dropna(subset=[EXCESS1])
+    h = daily(category, known_then, stamp)
+    d, group = h.scored, h.group
     if span:
-        d = d[d["Date"].between(pd.Timestamp(span[0]), pd.Timestamp(span[1]))]
-    g = d.groupby([d["Date"].dt.year.rename("Year"), d["Date"].dt.month.rename("Month"), "Scheme"])
+        keep = d["Date"].between(pd.Timestamp(span[0]), pd.Timestamp(span[1])).to_numpy()
+        d, group = d[keep], group[keep]
+    g = d.groupby(group)
     p = g[["IR", "Sigma", EXCESS1, EXCESS2]].mean()
     p["Last day"] = g["Date"].max()
-    return add_zone(p.reset_index())
+    month, scheme = np.divmod(p.index.to_numpy(np.int64), len(h.schemes))
+    p.insert(0, "Year", month // 12)
+    p.insert(1, "Month", month % 12 + 1)
+    p.insert(2, "Scheme", h.schemes[scheme])
+    return add_zone(p.reset_index(drop=True))
 
 
 def score(excess: pd.Series) -> float:
@@ -171,14 +172,38 @@ def pivot2(p1: pd.DataFrame, value=score) -> pd.DataFrame:
     return out
 
 
-@st.cache_data(show_spinner=False)
+def score_table(p1: pd.DataFrame) -> pd.DataFrame:
+    """Same numbers as pivot2(p1), all zones at once instead of one by one."""
+    e = p1[EXCESS1].to_numpy(float)
+    row = pd.Index(SIGMA_LABELS).get_indexer(p1["Sigma zone"])
+    col = pd.Index(IR_LABELS).get_indexer(p1["IR zone"])
+    shape = len(SIGMA_LABELS) + 1, len(IR_LABELS) + 1
+
+    def add_up(keep, values=None):
+        t = np.zeros(shape)
+        np.add.at(t, (row[keep], col[keep]), 1.0 if values is None else values[keep])
+        t[-1], t[:, -1] = t.sum(axis=0), t.sum(axis=1)
+        t[-1, -1] = t[-1, :-1].sum()
+        return t
+
+    known, up, down = ~np.isnan(e), e > 0, e < 0
+    months, wins, losses = add_up(known), add_up(up), add_up(down)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(losses > 0, (add_up(up, e) / wins) / (-add_up(down, e) / losses), NO_LOSS)
+        z = np.where(wins > 0, wins / months * ratio, 0.0)
+    out = pd.DataFrame(z, index=[*SIGMA_LABELS, TOTAL], columns=[*IR_LABELS, TOTAL])
+    out.index.name = "Scheme σ \\ IR"
+    return out
+
+
+@st.cache_data(show_spinner=False, max_entries=5000)
 def zone_scores(category: str, day, basis: str, span: tuple, stamp: tuple) -> pd.DataFrame:
     """Pivot 2 to use on a day. KNOWN keeps only months whose 1-year result was already in."""
     known = basis == KNOWN
     p = pivot1(category, known, stamp, () if known else span)
     if known:
         p = p[p["Last day"] + pd.DateOffset(years=1) <= day]
-    return pivot2(p)
+    return score_table(p)
 
 
 # ---------------------------------------------------------------- pick
@@ -188,28 +213,34 @@ def rank_schemes(category: str, day: pd.Timestamp, basis: str = WHOLE, span: tup
     return _rank(category, day, basis, span, data_stamp())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False, max_entries=5000)
+def _schemes_on(category: str, day: pd.Timestamp, known: bool, stamp: tuple) -> pd.DataFrame:
+    """IR, sigma, zones and AUM of every scheme on a day. Does not depend on the dates picked on the
+    page, so it is kept when they change. Shared: never change it in place."""
+    d = add_zone(daily(category, known, stamp).latest(day)).reset_index(drop=True)
+    d["AUM (₹ crore)"] = d["Scheme"].map(load_aum().loc[category]["AUM"])
+    return d[["Scheme", "IR", "Sigma", "Sigma zone", "IR zone", "AUM (₹ crore)"]]
+
+
+@st.cache_data(show_spinner=False, max_entries=5000)
 def _rank(category: str, day: pd.Timestamp, basis: str, span: tuple, stamp: tuple) -> pd.DataFrame:
     known = basis == KNOWN
-    d = daily_table(category, known, stamp)
-    d = d[(d["Date"] <= day) & (d["Date"] > day - pd.Timedelta(days=mf_rank.STALE_DAYS))]
-    d = add_zone(d.drop_duplicates("Scheme", keep="last"))
+    d = _schemes_on(category, day, known, stamp)
     if d.empty:
         return d
     z = zone_scores(category, day if known else None, basis, span, stamp)
-    d["Zone score"] = [z.loc[s, i] for s, i in zip(d["Sigma zone"], d["IR zone"])]
-    d["σ row total"] = d["Sigma zone"].map(z[TOTAL])
-    d["IR column total"] = d["IR zone"].map(z.loc[TOTAL])
-    aum = load_aum().loc[category]
-    d["AUM (₹ crore)"] = d["Scheme"].map(aum["AUM"])
-    # rounding stops tiny float differences from breaking a real tie
-    keys = d[["Zone score", "σ row total", "IR column total"]].round(9)
-    keys["AUM"] = d["AUM (₹ crore)"].fillna(0)
-    order = keys.sort_values(list(keys.columns), ascending=False, kind="stable").index
-    d = d.loc[order].reset_index(drop=True)
-    d.insert(0, "Pick order", range(1, len(d) + 1))
-    return d[["Pick order", "Scheme", "IR", "Sigma", "Sigma zone", "IR zone", "Zone score",
-              "σ row total", "IR column total", "AUM (₹ crore)"]]
+    grid = z.to_numpy()
+    row, col = z.index.get_indexer(d["Sigma zone"]), z.columns.get_indexer(d["IR zone"])
+    zone, by_sigma, by_ir = grid[row, col], grid[row, -1], grid[-1, col]
+    aum = d["AUM (₹ crore)"].to_numpy(float)
+    # highest first; the last key counts most. Rounding stops tiny float differences from breaking a real tie
+    order = np.lexsort((-np.nan_to_num(aum), -by_ir.round(9), -by_sigma.round(9), -zone.round(9)))
+    out = d.iloc[order].reset_index(drop=True)
+    out.insert(0, "Pick order", range(1, len(d) + 1))
+    out.insert(6, "Zone score", zone[order])
+    out.insert(7, "σ row total", by_sigma[order])
+    out.insert(8, "IR column total", by_ir[order])
+    return out
 
 
 # ---------------------------------------------------------------- page
@@ -233,6 +264,25 @@ def blocks(p1: pd.DataFrame) -> dict:
             "Average loss (Scheme − Bench 1Y)": pivot2(p1, lambda e: e[e < 0].mean())}
 
 
+def write_table(book, name: str, t: pd.DataFrame, day_fmt, head):
+    """Same sheet as DataFrame.to_excel(index=False), but written column by column, which is much faster."""
+    ws = book.add_worksheet(name)
+    ws.write_row(0, 0, list(t.columns), head)
+    for j, c in enumerate(t.columns):
+        values = t[c]
+        if pd.api.types.is_numeric_dtype(values):
+            write, extra = ws.write_number, ()
+        elif c == "Date" or c.endswith("date"):         # Excel stores a date as days since 30/12/1899
+            values = (pd.to_datetime(values) - pd.Timestamp("1899-12-30")) / pd.Timedelta(days=1)
+            write, extra = ws.write_number, (day_fmt,)
+        else:
+            write, extra = ws.write_string, ()
+        for i, (v, blank) in enumerate(zip(values.tolist(), values.isna().tolist()), 1):
+            if not blank:
+                write(i, j, v, *extra)
+    return ws
+
+
 def zones_excel(d0, d1, categories=tuple(CATEGORIES), progress=None) -> bytes:
     """Every daily observation between two dates, Pivot 1 and Pivot 2, for each category."""
     stamp, span, bio = data_stamp(), (d0, d1), io.BytesIO()
@@ -241,6 +291,7 @@ def zones_excel(d0, d1, categories=tuple(CATEGORIES), progress=None) -> bytes:
                         datetime_format=mf_rank.DATE_FMT) as xw:
         fmt = lambda **k: xw.book.add_format(k)                                      # noqa: E731
         pct, num, whole = (fmt(num_format=f) for f in ("0.00%", "0.00", "0"))
+        day_fmt, plain_head = fmt(num_format=mf_rank.DATE_FMT), fmt(bold=True, border=1, align="center", valign="top")
         head, title = fmt(bold=True, bg_color="#DCE6F1", border=1), fmt(bold=True, font_size=12)
         sheets = {}
         for n, cat in enumerate(categories):
@@ -285,8 +336,7 @@ def zones_excel(d0, d1, categories=tuple(CATEGORIES), progress=None) -> bytes:
             sheets[f"{short} daily"] = d
         for n, (name, t) in enumerate(sheets.items()):
             tell(0.4 + 0.55 * n / len(sheets), f"Writing sheet: {name}...")
-            t.to_excel(xw, sheet_name=name, index=False)
-            ws = xw.sheets[name]
+            ws = write_table(xw.book, name, t, day_fmt, plain_head)
             ws.freeze_panes(1, 3)
             ws.autofilter(0, 0, len(t), len(t.columns) - 1)
             for i, h in enumerate(t.columns):

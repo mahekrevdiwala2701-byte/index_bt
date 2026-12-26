@@ -26,10 +26,8 @@ CATEGORY = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap"}
 GOLD = "GOLDBEES"
 MAX_AGE = pd.DateOffset(years=1)
 INDEX_TRI = {"Nifty": "nifty100_tri.csv", "Midcap": "midcap100_tri.csv", "Smallcap": "smallcap100_tri.csv"}
-NO_PEEK = "MF portfolio, no look-ahead in zones"
-COLOURS = {"MF portfolio": "#f43f5e", NO_PEEK: "#f59e0b",
-           "Same signals, index TRI": "#3b82f6",
-           "Nifty 500 TRI": "#64748b"}
+INDEX_ONLY = "Index only (same signals)"
+COLOURS = {"MF portfolio": "#f43f5e", INDEX_ONLY: "#3b82f6", "Nifty 500 TRI": "#94a3b8"}
 
 
 # ---------------------------------------------------------------- prices
@@ -78,6 +76,7 @@ def zone_picker(basis: str, span: tuple = ()):
 
 
 def index_picker(index, day, exclude):
+    """Buys the index itself instead of a fund."""
     return (GOLD if index == "Gold" else "INDEX TRI"), ""
 
 
@@ -138,11 +137,11 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, yearly_swi
                 buy(i, n, cash * extra / sum(up.values()),
                     f"First signal: {n} {new[n]:.0%}" if start else f"{n} {weight[n]:.0%} → {new[n]:.0%}")
             weight = dict(new)
-        if yearly_switch:
-            old = [x for x in lots if x["Index"] != "Gold" and px.dates[i] > x["Bought on"] + MAX_AGE]
-            for lot in old:
-                money = sell(i, lot, 1.0, "Held more than 1 year")
-                buy(i, lot["Index"], money, "Replaces a scheme held more than 1 year", [lot["Scheme"]])
+        old = [x for x in lots if yearly_switch and x["Index"] != "Gold"
+               and px.dates[i] > x["Bought on"] + MAX_AGE]
+        for lot in old:
+            money = sell(i, lot, 1.0, "Held more than 1 year")
+            buy(i, lot["Index"], money, "Replaces a scheme held more than 1 year", [lot["Scheme"]])
         equity.append(sum(value(x, i) for x in lots))
 
     eq = pd.Series(equity, index=px.dates[first:])
@@ -187,6 +186,7 @@ def line_chart(curves: dict, title: str, fmt: str) -> None:
     ).properties(height=340).interactive(), use_container_width=True)
 
 
+@st.fragment                                    # a click here does not rerun the other tabs
 def render(oldest_first: bool = True) -> None:
     st.title("MF Portfolio")
     st.caption("Same signals and weights as the Portfolio page, invested in the scheme picked from the zone "
@@ -205,7 +205,7 @@ def render(oldest_first: bool = True) -> None:
                         format="DD/MM/YYYY", key="mfp_end")
     amount = c3.number_input("Amount invested (₹)", min_value=1000, value=100000, step=10000, key="mfp_amount")
     rank_w = WEIGHT_SCHEMES[c4.selectbox("Weights", list(WEIGHT_SCHEMES), key="mfp_scheme")]
-    cost = c5.number_input("Cost per trade (%)", 0.0, 5.0, 0.10, 0.05, key="mfp_cost",
+    cost = c5.number_input("Cost per trade (%)", 0.0, 5.0, 0.0, 0.05, key="mfp_cost",
                            help="Charged on every rupee bought or sold. Put exit load here if you want it counted.") / 100
     lag = int(st.checkbox("Trade one week after the signal", value=True, key="mfp_lag"))
     basis = st.radio("Zone scores from", [mf_zone.WHOLE, mf_zone.KNOWN], horizontal=True, key="mfp_basis",
@@ -234,17 +234,11 @@ def render(oldest_first: bool = True) -> None:
         with st.spinner("Picking schemes..."):
             px = Prices(prices)
             eq, trades, held = run(px, targets, zone_picker(basis, span), cost, amount)
-            check = None
-            if basis == mf_zone.WHOLE:                           # same rules, zones from past data only
-                check = run(px, targets, zone_picker(mf_zone.KNOWN), cost, amount)[0]
-            tri_eq, _, _ = run(px, targets, index_picker, cost, amount, yearly_switch=False)
+            index_eq = run(px, targets, index_picker, cost, amount, yearly_switch=False)[0]
     except Exception as e:                                       # noqa: BLE001
         st.error(f"Could not run the portfolio: {e}")
         return
-    curves = {"MF portfolio": eq}
-    if check is not None:
-        curves[NO_PEEK] = check
-    curves["Same signals, index TRI"] = tri_eq
+    curves = {"MF portfolio": eq, INDEX_ONLY: index_eq}
     tri500, _ = load_tri()
     if tri500 is not None:
         bench = tri_curve(prices, tri500, min(targets), cost, amount)
@@ -283,9 +277,9 @@ def render(oldest_first: bool = True) -> None:
     st.dataframe(show, use_container_width=True, column_config={
         **{c: num(format="%.1f%%") for c in show.columns if c.endswith("%")},
         "Sharpe": num(format="%.2f"), "Calmar": num(format="%.2f")})
-    if check is not None:
-        st.caption(f"**{NO_PEEK}** follows the same rules but scores the zones only from results already known "
-                   "on each buy date. It is the fairer guide to what this method could have earned.")
+    st.caption(f"**{INDEX_ONLY}** follows the same signals, weights and dates, but buys the Nifty 100, Midcap 100 and "
+               "Smallcap 100 indices (dividends included) and GOLDBEES instead of funds. "
+               "**Nifty 500 TRI** is bought once and held.")
     st.subheader("Drawdown")
     line_chart({n: drawdown(s, amount) for n, s in curves.items()}, "Drawdown %", ".1f")
     st.subheader("Calendar-year returns")

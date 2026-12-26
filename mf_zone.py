@@ -78,33 +78,49 @@ def no_repeats(s: pd.Series) -> pd.Series:
     return s[~s.index.duplicated(keep="last")]
 
 
-@st.cache_data(show_spinner="Reading IR and NAV of every scheme...")
+@st.cache_data(show_spinner="Reading IR and NAV of every scheme (only slow the first time)...")
+def category_data(category: str, stamp: tuple) -> tuple:
+    """(IR, NAV, index closes) of a category, without repeated dates."""
+    irs, navs, bench = mf_rank.load_category(category)
+    return {n: no_repeats(v) for n, v in irs.items()}, {n: no_repeats(v) for n, v in navs.items()}, bench
+
+
+def ir_and_sigma(v: pd.Series, days: pd.DatetimeIndex, known_then: bool) -> pd.DataFrame:
+    """Same IR and sigma as mf_rank.scheme_rows, without its slow day-by-day BUY signal loop."""
+    sd = v.expanding(min_periods=2).std() if known_then else pd.Series(v.std(), index=v.index)
+    pos = np.searchsorted(v.index.values, days.values, side="right") - 1
+    last = np.clip(pos, 0, None)
+    fresh = (pos >= 0) & ((days.values - v.index.values[last]) <= np.timedelta64(mf_rank.STALE_DAYS, "D"))
+    out = pd.DataFrame({"IR": v.to_numpy(float)[last], "Sigma": sd.to_numpy(float)[last]}, index=days)
+    return out[fresh & (out["Sigma"].to_numpy() > 0)]
+
+
+@st.cache_data(show_spinner="Preparing daily observations...")
 def daily_table(category: str, known_then: bool, stamp: tuple) -> pd.DataFrame:
     """Date, Scheme, IR, sigma, excess return over the next 1 / 2 years, on every weekday."""
-    irs, navs, bench = mf_rank.load_category(category)
+    irs, navs, bench = category_data(category, stamp)
     end = max(v.index[-1] for v in irs.values() if len(v))
     days = pd.bdate_range("2007-04-02", end)
     bench_ret = {y: mf_rank.forward_returns(bench, days, y)[1] for y in (1, 2)}
     parts = []
     for name, v in irs.items():
-        v, nav = no_repeats(v), no_repeats(navs[name])
+        nav = navs[name]
         if len(v) < 2:
             continue
-        r = mf_rank.scheme_rows(name, v, days, known_then)
+        r = ir_and_sigma(v, days, known_then)
         if r.empty:
             continue
         pos = days.get_indexer(r.index)
         d = pd.DataFrame({"Date": r.index, "Scheme": name, "IR": r["IR"].to_numpy(),
-                          "Sigma": r["Scheme σ"].to_numpy()})
+                          "Sigma": r["Sigma"].to_numpy()})
         for y, col in ((1, EXCESS1), (2, EXCESS2)):
             d[col] = mf_rank.forward_returns(nav, r.index, y)[1] - bench_ret[y][pos]
         parts.append(d)
     return pd.concat(parts, ignore_index=True)
 
 
-@st.cache_data(show_spinner=False)
 def nav_series(category: str, stamp: tuple) -> dict:
-    return {n: no_repeats(v) for n, v in mf_rank.load_category(category)[1].items()}
+    return category_data(category, stamp)[1]
 
 
 # ---------------------------------------------------------------- pivots
@@ -169,7 +185,11 @@ def zone_scores(category: str, day, basis: str, span: tuple, stamp: tuple) -> pd
 
 def rank_schemes(category: str, day: pd.Timestamp, basis: str = WHOLE, span: tuple = ()) -> pd.DataFrame:
     """Every scheme on a day, best pick first."""
-    stamp = data_stamp()
+    return _rank(category, day, basis, span, data_stamp())
+
+
+@st.cache_data(show_spinner=False)
+def _rank(category: str, day: pd.Timestamp, basis: str, span: tuple, stamp: tuple) -> pd.DataFrame:
     known = basis == KNOWN
     d = daily_table(category, known, stamp)
     d = d[(d["Date"] <= day) & (d["Date"] > day - pd.Timedelta(days=mf_rank.STALE_DAYS))]
@@ -297,6 +317,7 @@ def last_ir_day():
     return pd.read_csv(mf_rank.SUMMARY, parse_dates=["Latest date"])["Latest date"].max().date()
 
 
+@st.fragment                                    # a click here does not rerun the other tabs
 def render(oldest_first: bool = True) -> None:
     st.subheader("MF Zone Pivots")
     if not mf_rank.SUMMARY.exists():

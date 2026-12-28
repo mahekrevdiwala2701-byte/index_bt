@@ -2,12 +2,15 @@
 
 Run with:  streamlit run app.py   (or double-click run_dashboard.bat)
 
-The internal tabs are in admin_app.py. The "Admin app" button opens them in the same window. It is
-shown only when the app is opened on this computer (localhost), so a client never sees it. All portfolio rules
+The internal tabs are in admin_app.py. The "Admin app" button opens them in the same window.
+If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
+the internal tabs open only on this computer (localhost), never online. All portfolio rules
 come from the existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); nothing is copied here.
 """
+import hmac
 import logging
 import runpy
+import time
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,7 +20,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-if st.session_state.get("open_admin"):              # the Admin app button was pressed
+if st.session_state.get("open_admin"):              # set only by admin_gate() below
     runpy.run_path(str(Path(__file__).with_name("admin_app.py")))
     st.stop()
 
@@ -249,6 +252,34 @@ def doubling_section(d: pd.DataFrame):
                   if len(full) else ""))
 
 
+def admin_password() -> str:
+    try:
+        return str(st.secrets["admin_password"]).strip()
+    except Exception:                                           # noqa: BLE001  no secrets file, or no such line
+        return ""
+
+
+def admin_gate():
+    """Open the internal tabs, after the password if one is set."""
+    password = admin_password()
+    if not password:
+        # The browser reports this address, so it only decides while no password is set.
+        if urlsplit(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1"):
+            st.session_state["open_admin"] = True
+            st.rerun()
+        st.warning('The admin password is not set yet. In Streamlit, open Manage app > Settings > Secrets and add: '
+                   'admin_password = "your password"')
+        return
+    with st.form("admin_login"):
+        typed = st.text_input("Admin password", type="password")
+        if st.form_submit_button("Open admin app", type="primary"):
+            if hmac.compare_digest(typed.encode(), password.encode()):
+                st.session_state["open_admin"] = True
+                st.rerun()
+            time.sleep(1)                                       # slows down guessing
+            st.error("Wrong password.")
+
+
 def fund_name(name: str) -> str:
     """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
     if name == mfp.GOLD:
@@ -351,9 +382,11 @@ def main() -> None:
             ".block-container{max-width:1240px;padding-top:4.5rem}</style>")
     title, button = st.columns([5, 1], vertical_alignment="center")
     title.title("Mutual Fund Portfolio")
-    if urlsplit(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1"):
-        button.button("Admin app", width="stretch",
-                      on_click=lambda: st.session_state.update(open_admin=True))
+    if button.button("Admin app", width="stretch"):
+        st.session_state["ask_admin"] = True
+    if st.session_state.get("ask_admin"):
+        admin_gate()
+        st.stop()
     try:
         with st.spinner("Loading the latest data..."):
             prices, _ = inputs()

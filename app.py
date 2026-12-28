@@ -2,16 +2,24 @@
 
 Run with:  streamlit run app.py   (or double-click run_dashboard.bat)
 
-The internal tabs are in admin_app.py, so a client never sees them. All portfolio rules
+The internal tabs are in admin_app.py. The "Admin app" button opens them in the same window. It is
+shown only when the app is opened on this computer (localhost), so a client never sees it. All portfolio rules
 come from the existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); nothing is copied here.
 """
 import logging
+import runpy
 from datetime import date
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
+
+if st.session_state.get("open_admin"):              # the Admin app button was pressed
+    runpy.run_path(str(Path(__file__).with_name("admin_app.py")))
+    st.stop()
 
 st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout="wide",
                    initial_sidebar_state="collapsed")
@@ -41,6 +49,11 @@ FUND, INDEX, BENCH = "MF portfolio", "Index only", "Nifty 500 TRI"
 TRI_LINES = {"Nifty 100 TRI": "Nifty", "Midcap 100 TRI": "Midcap", "Smallcap 100 TRI": "Smallcap"}
 COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5",
            "Nifty 100 TRI": "#12a594", "Midcap 100 TRI": "#8e4ec6", "Smallcap 100 TRI": "#d6409f"}
+# doubling rule, same as the "Nifty TRI Doubling Comparison" sheet
+MULTIPLE = 2.0              # 2 = double
+MIN_DOUBLED = 0.95          # the chart leaves out a year in which fewer start dates than this have doubled
+OURS = "Our portfolio"      # the INDEX line: the indices and gold, held by the signals
+DOUBLE_COLOURS = {OURS: COLOURS[INDEX], **{n: COLOURS[n] for n in TRI_LINES}, "Gold": "#a67c00"}
 ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
@@ -91,10 +104,39 @@ def ratios(curves: dict) -> dict:
     return out
 
 
-def weekly_tri(index: str) -> pd.Series:
-    """Last value of each week of one TRI file in data/, indexed by week as load_tri() does."""
+def daily_tri(index: str) -> pd.Series:
+    """Every trading day of one TRI file in data/."""
     d = pd.read_csv(TRI_FILE.parent / mfp.INDEX_TRI[index], parse_dates=["Date"]).dropna().sort_values("Date")
-    return d.groupby(d["Date"].dt.to_period("W"))["TRI"].last().astype(float)
+    return d.set_index("Date")["TRI"].astype(float)
+
+
+def weekly_tri(index: str) -> pd.Series:
+    """Last value of each week, indexed by week as load_tri() does."""
+    d = daily_tri(index)
+    return d.groupby(d.index.to_period("W")).last()
+
+
+def days_to_double(s: pd.Series) -> pd.Series:
+    """For every start date: calendar days until the first later date on which the value is MULTIPLE times
+    the start value. NaN = not reached yet."""
+    v, day = s.to_numpy(float), s.index.to_numpy()
+    out = np.full(len(v), np.nan)
+    for i in range(len(v) - 1):
+        hit = v[i + 1:] >= MULTIPLE * v[i]
+        j = hit.argmax()
+        if hit[j]:
+            out[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D")
+    return pd.Series(out, index=s.index)
+
+
+def doubling_by_year(lines: dict) -> pd.DataFrame:
+    """One row per line and start year: average years to double (only starts that did) and share doubled."""
+    rows = []
+    for name, s in lines.items():
+        days = days_to_double(s)
+        g = days.groupby(days.index.year)
+        rows.append(pd.DataFrame({"Line": name, "Years": g.mean() / 365, "Share": g.count() / g.size()}))
+    return pd.concat(rows).rename_axis("Year").reset_index()
 
 
 @st.cache_data(show_spinner=False, max_entries=50, ttl=3600)
@@ -116,7 +158,11 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
         curves[name] = tri_curve(prices, weekly_tri(index), min(targets), COST, AMOUNT)
     if any(c is None or c.isna().any() for c in curves.values()):
         raise ValueError(f"missing prices or benchmark ({error})")
-    return {"curves": curves, "held": held, "ratios": ratios(curves)}
+    # the TRI files have every trading day; the portfolio and gold have one value a week
+    first, last = eq.index[0], eq.index[-1]
+    double = {OURS: index_eq, **{n: daily_tri(i).loc[first:last] for n, i in TRI_LINES.items()},
+              "Gold": prices.set_index("Date")["Gold"].astype(float).loc[first:last]}
+    return {"curves": curves, "held": held, "ratios": ratios(curves), "doubling": doubling_by_year(double)}
 
 
 # ---------------------------------------------------------------- charts
@@ -153,6 +199,54 @@ def yearly_chart(yearly: pd.DataFrame):
         color=colour_by_line(yearly.columns),
         tooltip=["Year:O", alt.Tooltip("Line:N", title="Series"), alt.Tooltip("Return:Q", format=".1%")],
     ).properties(height=300), width="stretch")
+
+
+def doubling_section(d: pd.DataFrame):
+    st.markdown("#### Years to double, by start year")
+    names = list(DOUBLE_COLOURS)
+    shown = d[d["Share"] >= MIN_DOUBLED]
+    if shown.empty:
+        st.info("The chosen period is too short: no start year has doubled yet.")
+    else:
+        base = alt.Chart(shown).encode(
+            x=alt.X("Year:O", title=None, axis=alt.Axis(labelAngle=0)),
+            xOffset=alt.XOffset("Line:N", sort=names, scale=alt.Scale(domain=names)),
+            y=alt.Y("Years:Q", title="Years to double", axis=alt.Axis(tickCount=5)),
+            tooltip=[alt.Tooltip("Year:O", title="Start year"), alt.Tooltip("Line:N", title="Series"),
+                     alt.Tooltip("Years:Q", title="Average years", format=".1f"),
+                     alt.Tooltip("Share:Q", title="Start dates doubled", format=".0%")])
+        chart = base.mark_bar(cornerRadiusEnd=2).encode(
+            color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
+                            scale=alt.Scale(domain=names, range=list(DOUBLE_COLOURS.values()))))
+        n_years = shown["Year"].nunique()
+        if n_years <= 9:                                        # with more years the numbers would overlap
+            # a number starts at the left edge of its bar; dx moves it to the middle (half a bar at full width)
+            chart += base.mark_text(dx=67 / n_years, dy=-6, fontSize=10, color="#64748b").encode(text=alt.Text("Years:Q", format=".1f"))
+        st.altair_chart(chart.properties(height=340), width="stretch")
+    st.caption("A shorter bar doubled faster. A bar is missing when fewer than "
+               f"{MIN_DOUBLED:.0%} of that year's start dates have doubled so far.")
+
+    years = d.pivot(index="Year", columns="Line", values="Years")[names]
+    share = d.pivot(index="Year", columns="Line", values="Share")[names]
+
+    def cell(y, n):
+        if share.loc[y, n] == 0:
+            return "Not yet"
+        part = "" if share.loc[y, n] == 1 else f" ({int(share.loc[y, n] * 100)}% doubled)"
+        return f"{years.loc[y, n]:.1f}{part}"
+
+    table = pd.DataFrame([{n: cell(y, n) for n in names} for y in years.index], index=years.index.astype(str))
+    ok = years.where(share >= MIN_DOUBLED)
+    table["Fastest"] = [ok.loc[y].idxmin() if ok.loc[y].notna().any() else "—" for y in years.index]
+    full = years[(share == 1).all(axis=1)]                      # only years that are complete for every line
+    if len(full):
+        table.loc["Average*"] = [*(f"{v:.1f}" for v in full.mean()), full.mean().idxmin()]
+    st.table(table.rename_axis("Start year"))
+    st.caption("Every date in a year is a separate start; the figure is the average time until the value first "
+               f"reached {MULTIPLE:g} times the start value. {OURS} is the \"{INDEX}\" line above: indices and gold "
+               "bought by the signals. It and gold use weekly values, the TRI indices use every trading day."
+               + (f" *Only the {len(full)} start years in which every start date of all lines has doubled."
+                  if len(full) else ""))
 
 
 def fund_name(name: str) -> str:
@@ -222,6 +316,8 @@ def show(res: dict, scheme: str) -> None:
                "indices (dividends included) and gold instead of funds. "
                "The TRI lines put all the money in that one index on the first day and hold it.")
 
+    doubling_section(res["doubling"])
+
     left, right = st.columns(2, gap="large")
     with left:
         st.markdown("#### Return in each year")
@@ -252,8 +348,12 @@ def show(res: dict, scheme: str) -> None:
 
 def main() -> None:
     st.html("<style>[data-testid='stToolbar'],[data-testid='stDecoration'],footer{display:none}"
-            ".block-container{max-width:1240px;padding-top:2.2rem}</style>")
-    st.title("Mutual Fund Portfolio")
+            ".block-container{max-width:1240px;padding-top:4.5rem}</style>")
+    title, button = st.columns([5, 1], vertical_alignment="center")
+    title.title("Mutual Fund Portfolio")
+    if urlsplit(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1"):
+        button.button("Admin app", width="stretch",
+                      on_click=lambda: st.session_state.update(open_admin=True))
     try:
         with st.spinner("Loading the latest data..."):
             prices, _ = inputs()

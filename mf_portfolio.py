@@ -7,6 +7,11 @@ Rules
   3. Weight goes up (20 -> 30): the extra 10 buys a NEW scheme. Schemes already held are not touched.
   4. Weight goes down (40 -> 30): 10 is sold from the OLDEST scheme, then the next oldest.
   5. A scheme held for more than 1 year is sold, signal or not, and a new scheme is picked for that index.
+  6. A scheme is bought only if its zone edge was above 1 in the month of the buy or the 2 months before.
+     If no scheme qualifies, that money buys the index itself, until rule 4 or 5 sells it.
+  7. A holding below 10% of the portfolio is sold, and the money goes into the biggest scheme held in the
+     same index. The only holding of an index is kept, whatever its size. Checked every week.
+     If the extra money in rule 3 is below 10%, it goes straight into that biggest scheme too.
 Gold has no scheme data in this project, so gold is held as GOLDBEES and rule 5 does not apply to it.
 """
 import io
@@ -25,9 +30,12 @@ from portfolio import (FREQ, TRI_FILE, build_targets, drawdown, inr, load_prices
 
 CATEGORY = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap"}
 GOLD = "GOLDBEES"
-HISTORY_START = mf_zone.FIRST_DAY.date()       # 01/01/2018: the history on this page is fixed from here to the last date
+HISTORY_START = date(2010, 1, 1)               # default Start date, and the earliest one that can be picked
 MAX_AGE = pd.DateOffset(years=1)
+MIN_HOLDING = 0.10                             # a holding below this share of the portfolio is trimmed; 0 = never
 INDEX_TRI = {"Nifty": "nifty100_tri.csv", "Midcap": "midcap100_tri.csv", "Smallcap": "smallcap100_tri.csv"}
+# held when no scheme qualifies, and by the "Index only" line
+INDEX_FUND = {"Nifty": "Nifty 100 index", "Midcap": "Midcap 100 index", "Smallcap": "Smallcap 100 index"}
 INDEX_ONLY = "Index only (same signals)"
 COLOURS = {"MF portfolio": "#f43f5e", INDEX_ONLY: "#3b82f6", "Nifty 500 TRI": "#94a3b8"}
 
@@ -49,7 +57,7 @@ class Prices:
             if index == "Gold":
                 self.cache[key] = self.gold
             else:
-                if scheme == "INDEX TRI":
+                if scheme == INDEX_FUND[index]:
                     d = pd.read_csv(TRI_FILE.parent / INDEX_TRI[index], parse_dates=["Date"])
                     nav = d.set_index("Date")["TRI"].sort_index()
                 else:
@@ -66,20 +74,22 @@ def zone_picker(basis: str, span: tuple = ()):
         if index == "Gold":
             return GOLD, "Gold signal"
         t = mf_zone.rank_schemes(CATEGORY[index], day, basis, span)
+        t = t[t["Can be picked"] == "Yes"]
         if t.empty:
-            raise ValueError(f"no {CATEGORY[index]} scheme has an IR on {day:%d/%m/%Y}. "
-                             "Pick a later start date.")
+            return INDEX_FUND[index], (f"No {CATEGORY[index]} scheme had a zone edge above {mf_zone.MIN_EDGE:g} "
+                                       f"in the last {mf_zone.LOOKBACK} months, so the index is held")
         free = t[~t["Scheme"].isin(exclude)]
         r = (free if len(free) else t).iloc[0]
         aum = "not known" if pd.isna(r["AUM (₹ crore)"]) else f"₹{r['AUM (₹ crore)']:,.0f} cr"
-        return r["Scheme"], (f"σ {r['Sigma zone']}, IR {r['IR zone']}: score {r['Zone score']:.2f}, "
-                             f"σ row total {r['σ row total']:.2f}, AUM {aum}")
+        again = "" if len(free) else "every scheme above the limit was already held; "
+        return r["Scheme"], (f"{again}zone of {r['Best month']}: σ {r['Sigma zone']}, IR {r['IR zone']}, "
+                             f"edge {r['Zone score']:.2f}, σ row total {r['σ row total']:.0%}, AUM {aum}")
     return pick
 
 
 def index_picker(index, day, exclude):
     """Buys the index itself instead of a fund."""
-    return (GOLD if index == "Gold" else "INDEX TRI"), ""
+    return (GOLD if index == "Gold" else INDEX_FUND[index]), ""
 
 
 def run(px: Prices, targets: dict, pick, cost: float, initial: float, yearly_switch: bool = True) -> tuple:
@@ -114,6 +124,34 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, yearly_swi
             lots.remove(lot)
         return amount * (1 - cost)
 
+    def join(big, units, price):
+        """Add units to a holding; its buy price becomes the average."""
+        big["Buy price"] = (big["units"] * big["Buy price"] + units * price) / (big["units"] + units)
+        big["units"] += units
+
+    def buy_more(i, big, money, why):
+        price = px.get(big["Index"], big["Scheme"])[i]
+        log(i, "BUY MORE", big, money, why)
+        join(big, money * (1 - cost) / price, price)
+
+    def too_small(amount, total):
+        return amount < MIN_HOLDING * total * (1 - 1e-9)
+
+    def trim(i):
+        """Move every holding below MIN_HOLDING into the biggest holding of the same index."""
+        total = sum(value(x, i) for x in lots)
+        for lot in sorted(lots, key=lambda x: value(x, i)):
+            others = [x for x in lots if x["Index"] == lot["Index"] and x is not lot]
+            if not others or not too_small(value(lot, i), total):
+                continue
+            big = max(others, key=lambda x: value(x, i))
+            if big["Scheme"] == lot["Scheme"]:                  # same scheme bought twice: join, no trade needed
+                lots.remove(lot)
+                join(big, lot["units"], lot["Buy price"])
+            else:
+                money = sell(i, lot, 1.0, f"Below {MIN_HOLDING:.0%} of the portfolio, moved to {big['Scheme']}")
+                buy_more(i, big, money, f"Takes over {lot['Scheme']}, which was below {MIN_HOLDING:.0%}")
+
     for i in range(first, len(px.dates)):
         if i in targets:
             new = targets[i]
@@ -135,10 +173,19 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, yearly_swi
                         if need <= 1e-6:
                             break
             up = {n: new[n] - weight[n] for n in INDICES if new[n] > weight[n] + 1e-9}
+            total = cash + sum(value(x, i) for x in lots)
             for n, extra in up.items():                         # weights that went up: new scheme
-                buy(i, n, cash * extra / sum(up.values()),
-                    f"First signal: {n} {new[n]:.0%}" if start else f"{n} {weight[n]:.0%} → {new[n]:.0%}")
+                money = cash * extra / sum(up.values())
+                text = f"First signal: {n} {new[n]:.0%}" if start else f"{n} {weight[n]:.0%} → {new[n]:.0%}"
+                mine = [x for x in lots if x["Index"] == n]
+                if mine and too_small(money, total):            # too little for a scheme of its own
+                    buy_more(i, max(mine, key=lambda x: value(x, i)), money,
+                             f"{text}; below {MIN_HOLDING:.0%}, so added to the biggest scheme held")
+                else:
+                    buy(i, n, money, text)
             weight = dict(new)
+        trim(i)                                                 # before the yearly switch, so a small piece
+                                                                # does not get a new scheme of its own
         old = [x for x in lots if yearly_switch and x["Index"] != "Gold"
                and px.dates[i] > x["Bought on"] + MAX_AGE]
         for lot in old:
@@ -216,7 +263,7 @@ def render(oldest_first: bool = True) -> None:
     last = prices["Date"].iloc[-1].date()
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    start = c1.date_input("Start date", date(2018, 4, 1), min_value=HISTORY_START, max_value=last,
+    start = c1.date_input("Start date", HISTORY_START, min_value=HISTORY_START, max_value=last,
                           format="DD/MM/YYYY", key="mfp_start")
     end = c2.date_input("End date", last, min_value=HISTORY_START, max_value=last,
                         format="DD/MM/YYYY", key="mfp_end")
@@ -272,7 +319,8 @@ def render(oldest_first: bool = True) -> None:
     target = table.iloc[-1]
     st.caption("Signal weights now: " + ", ".join(f"{n} {target[f'{n} %']:g}%" for n in INDICES)
                + f". Last trade: {newest['Date'].iloc[0]:%d/%m/%Y}. Actual weights drift from the signal weights "
-                 "because schemes already held are never topped up or trimmed to rebalance.")
+                 "because schemes already held are not rebalanced. Only a holding below "
+                 f"{MIN_HOLDING:.0%} is sold and moved into the biggest scheme of the same category.")
 
     st.subheader("Which scheme would be picked today")
     ranking = {}
@@ -281,10 +329,16 @@ def render(oldest_first: bool = True) -> None:
         t.insert(1, "Held", t["Scheme"].isin(held.loc[held["Index"] == n, "Scheme"]).map({True: "Yes", False: ""}))
         ranking[cat] = t
         tab.dataframe(t, hide_index=True, use_container_width=True, column_config={
-            c: num(format="%.2f") for c in ("IR", "Sigma", "Zone score", "σ row total", "IR column total")}
+            c: num(format="%.2f") for c in ("IR", "Sigma", "Zone score", "σ row total", "IR column total",
+                                            *mf_zone.EDGE_COLUMNS)}
             | {"AUM (₹ crore)": num(format="%.0f")})
-    st.caption("Highest zone score first, then σ row Grand Total, IR column Grand Total and AUM. "
-               "A scheme you already hold is skipped, so the next one is bought.")
+        with tab.expander(f"{cat}: edge of every zone used for this pick"):
+            known = basis == mf_zone.KNOWN
+            st.dataframe(mf_zone.styled_scores(mf_zone.zone_scores(
+                cat, today if known else None, basis, span, mf_zone.data_stamp())), use_container_width=True)
+    st.caption(f"Zone score = the best edge of this month and the {mf_zone.LOOKBACK - 1} months before it. Highest first, "
+               "then σ row Grand Total, IR column Grand Total and AUM. Only an edge above "
+               f"{mf_zone.MIN_EDGE:g} can be picked. A scheme you already hold is skipped if another one qualifies.")
 
     st.subheader("Growth of your money")
     line_chart(curves, "Value (₹)", ",.0f")
@@ -319,6 +373,8 @@ def render(oldest_first: bool = True) -> None:
             "- **The ratio signals look ahead too**: their regression lines are fitted on all weeks.\n"
             f"- **AUM is the {aum_day} figure for every date.** Older AUM is not in this project.\n"
             "- **Only funds that exist today are in the data.** Closed or merged funds are missing.\n"
+            f"- **No scheme with an edge above {mf_zone.MIN_EDGE:g}?** That money is held in the index of the category.\n"
+            "- **A high edge can rest on very few months.** A zone that never lost scores 5 even with one month in it.\n"
             "- **Exit load and capital gains tax are not counted**, and this method sells often.\n"
             "- **Gold is GOLDBEES**, because the project has no gold fund data.\n"
             "- **Not advice.** This replays past data.")

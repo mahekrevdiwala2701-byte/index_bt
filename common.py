@@ -34,6 +34,7 @@ CSV_FILES = {
 # Fixed rules.
 #   BUY  when RSI < rsi       and (Ratio - Lower channel) < diff
 #   SELL when RSI > sell_rsi  and (Upper channel - Ratio) < sell_diff
+#   In the first weeks there is no RSI yet: then only the difference is checked
 #   otherwise AVOID (also AVOID if BUY and SELL are true in the same week)
 # "scale" multiplies the ratio (default 100). The diff thresholds are in ratio units, so the
 # ratio should sit around the same size (roughly 20-80) for every pair.
@@ -62,6 +63,8 @@ MA_PERIOD = 21   # weeks
 
 # channel width = regression line +/- this many standard deviations
 CHANNEL_WIDTH = 1.5        # all dashboards
+
+BUY_GAP_WEEKS = 13         # buy signals further apart than this are two separate buy periods
 
 
 def to_number(s: pd.Series) -> pd.Series:
@@ -158,16 +161,18 @@ def fit_line(y: pd.Series):
 
 
 def make_signal(df: pd.DataFrame, title: str) -> np.ndarray:
-    """'buy', 'sell' or 'avoid' for every week."""
+    """'buy', 'sell' or 'avoid' for every week. Weeks with no RSI use only the difference."""
     rule = BUY_RULES[title]
-    buy = (df["RSI"] < rule["rsi"]) & (df["Ratio - Lower channel"] < rule["diff"])
-    sell = (df["RSI"] > rule["sell_rsi"]) & (df["Upper channel - Ratio"] < rule["sell_diff"])
+    no_rsi = df["RSI"].isna()
+    buy = (no_rsi | (df["RSI"] < rule["rsi"])) & (df["Ratio - Lower channel"] < rule["diff"])
+    sell = (no_rsi | (df["RSI"] > rule["sell_rsi"])) & (df["Upper channel - Ratio"] < rule["sell_diff"])
     return np.select([buy & ~sell, sell & ~buy], ["buy", "sell"], default="avoid")
 
 
 def show_chart(df: pd.DataFrame, title: str) -> None:
     """Ratio with regression line and channel. Green triangles up = buy, red triangles down = sell."""
     names = ["Ratio", "Regression line", "Upper channel", "Lower channel"]
+    df = df.assign(**{"RSI text": ["None" if pd.isna(v) else f"{v:.2f}" for v in df["RSI"]]})
     lines = df.melt("Date", names, var_name="Line", value_name="Value")
     y_axis = alt.Y("Value:Q", title=title, scale=alt.Scale(zero=False))
 
@@ -186,7 +191,7 @@ def show_chart(df: pd.DataFrame, title: str) -> None:
         y=y_axis,
         tooltip=[alt.Tooltip("Date:T", title="Buy week", format="%d/%m/%Y"),
                  alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
-                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("RSI text:N", title="RSI"),
                  alt.Tooltip("Ratio - Lower channel:Q", title="Diff", format=".2f")],
     )
     sells = df[df["Signal"] == "sell"].rename(columns={"Ratio": "Value"})
@@ -197,7 +202,7 @@ def show_chart(df: pd.DataFrame, title: str) -> None:
         y=y_axis,
         tooltip=[alt.Tooltip("Date:T", title="Sell week", format="%d/%m/%Y"),
                  alt.Tooltip("Value:Q", title="Ratio", format=".2f"),
-                 alt.Tooltip("RSI:Q", format=".2f"),
+                 alt.Tooltip("RSI text:N", title="RSI"),
                  alt.Tooltip("Upper channel - Ratio:Q", title="Diff", format=".2f")],
     )
     st.altair_chart((line_chart + buy_markers + sell_markers).properties(height=450).interactive(),
@@ -240,6 +245,49 @@ def build_ratio(top_gid, bottom_gid, scale: float = 100) -> pd.DataFrame:
     return df
 
 
+def buy_periods(df: pd.DataFrame, title: str, gap_weeks: int = BUY_GAP_WEEKS) -> pd.DataFrame:
+    """One row per group of BUY weeks: first BUY, last BUY and the calendar days between them.
+    A new period starts after more than gap_weeks without a BUY, or if a SELL came in between."""
+    d = df.sort_values("Date")
+    d["Sells"] = (d["Signal"] == "sell").cumsum()                   # changes when a SELL comes in between
+    buys = d[d["Signal"] == "buy"]
+    if buys.empty:
+        return pd.DataFrame()
+    new = (buys["Date"].diff() > pd.Timedelta(weeks=gap_weeks)) | (buys["Sells"].diff() > 0)
+    out = buys.groupby(new.cumsum().to_numpy()).agg(**{
+        "First buy": ("Date", "min"), "Last buy": ("Date", "max"), "Buy weeks": ("Date", "size"),
+        "Ratio at first buy": ("Ratio", "first"), "Ratio at last buy": ("Ratio", "last")}).reset_index(drop=True)
+    out.insert(2, "Days", (out["Last buy"] - out["First buy"]).dt.days)
+    out.insert(0, "Pair", title)
+    out.insert(1, "Period", range(1, len(out) + 1))
+    # the newest period can still grow if its last BUY is recent and no SELL came after it
+    could_grow = ((d["Date"].iloc[-1] - out["Last buy"] <= pd.Timedelta(weeks=gap_weeks))
+                  & (out["Period"] == len(out)) & (d["Signal"].where(d["Signal"] != "avoid").ffill().iloc[-1] == "buy"))
+    out["Status"] = np.where(could_grow, "May continue", "Ended")
+    return out
+
+
+def show_buy_periods(df: pd.DataFrame, title: str, oldest_first: bool) -> None:
+    st.markdown("**Buy periods: first buy signal to last buy signal**")
+    gap = int(st.number_input("Start a new period after this many weeks without a buy signal", 1, 104,
+                              BUY_GAP_WEEKS, key=f"buy_gap_{title}"))
+    t = buy_periods(df, title, gap)
+    if t.empty:
+        st.info("No buy signal so far.")
+        return
+    day, num = st.column_config.DateColumn, st.column_config.NumberColumn
+    st.dataframe(t.drop(columns="Pair").sort_values("Period", ascending=oldest_first), hide_index=True,
+                 use_container_width=True, column_config={
+                     "First buy": day(format="DD/MM/YYYY"), "Last buy": day(format="DD/MM/YYYY"),
+                     "Ratio at first buy": num(format="%.2f"), "Ratio at last buy": num(format="%.2f")})
+    st.caption("Days = calendar days from the first to the last buy signal. 0 = only one buy week. "
+               "A sell signal also ends a period.")
+    name = "_".join(title.replace("/", " ").split()).lower()
+    st.download_button("⬇️ Download buy periods (CSV)",
+                       t.to_csv(index=False, date_format="%d/%m/%Y", float_format="%.4f").encode("utf-8-sig"),
+                       f"buy_periods_{name}.csv", "text/csv", key=f"buy_csv_{title}")
+
+
 def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
     st.subheader(title)
     try:
@@ -258,8 +306,10 @@ def show_ratio_tab(title: str, top_gid, bottom_gid, oldest_first: bool) -> None:
     rule = BUY_RULES[title]
     st.caption(f"Buy when RSI < {rule['rsi']} and Ratio - Lower channel < {rule['diff']}. "
                f"Sell when RSI > {rule['sell_rsi']} and Upper channel - Ratio < {rule['sell_diff']}. "
+               "In the first weeks, when there is no RSI yet, only the difference is checked. "
                f"Green triangle up = buy week, red triangle down = sell week.")
     show_chart(df, title)
+    show_buy_periods(df, title, oldest_first)
 
     num = st.column_config.NumberColumn
     st.dataframe(

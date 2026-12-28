@@ -246,7 +246,7 @@ def main() -> None:
 
     with st.form("choose"):
         c1, c2, c3, c4 = st.columns([1, 1, 1.2, 1], vertical_alignment="bottom")
-        start = c1.date_input("Start date", date(2018, 4, 1), min_value=mfp.HISTORY_START, max_value=last,
+        start = c1.date_input("Start date", mfp.HISTORY_START, min_value=mfp.HISTORY_START, max_value=last,
                               format="DD/MM/YYYY")
         end = c2.date_input("End date", last, min_value=mfp.HISTORY_START, max_value=last, format="DD/MM/YYYY")
         names = {name.split(" (")[0]: name for name in WEIGHT_SCHEMES}

@@ -9,10 +9,13 @@ Pivot 2 = Pivot 1 grouped into zones: scheme sigma (rows) x IR (columns). Each z
           If a zone never lost, gain / loss counts as 5. An empty zone scores 0.
           This is the formula in the Pivot Table 2 tab of the Google Sheets.
 
-Picking a scheme on a day:
-  1. find the zone every scheme is in that day and take the highest score
-  2. same score      -> higher Grand Total of the sigma row, then of the IR column
+Picking a scheme on a day (the score of a zone is also called its edge):
+  1. find the zone of every scheme in the month of that day and in the 2 months before it
+     (bought in May: May, April and March) and take the highest edge of the 3 months
+  2. same edge       -> higher Grand Total of the sigma row, then of the IR column
   3. still the same  -> biggest AUM
+  A zone counts only if its edge is above 1. If no scheme has one, nothing is picked.
+With "Selected dates", the zones are built only from the days between the Start and End date.
 """
 import io
 import re
@@ -38,6 +41,11 @@ SIGMA_EDGES = [-np.inf, 35, 40, 45, 50, 55, 60, 65, np.inf]
 SIGMA_LABELS = ["< 35", "35 - 40", "40 - 45", "45 - 50", "50 - 55", "55 - 60", "60 - 65", "> 65"]
 NO_LOSS = 5.0                                   # gain / loss when a zone has no losing month
 TOTAL = "Grand Total"
+LOOKBACK = 3                                    # months checked for a pick: the month of the day + 2 before it
+MIN_EDGE = 1.0                                  # a zone score must be above this for a scheme to be picked
+EDGE_COLUMNS = ["Edge this month", *[f"Edge {k} month{'s' if k > 1 else ''} back" for k in range(1, LOOKBACK)]]
+RANK_COLUMNS = ["Pick order", "Scheme", "Can be picked", "Zone score", "Best month", "Sigma zone", "IR zone",
+                "σ row total", "IR column total", "AUM (₹ crore)", *EDGE_COLUMNS, "IR", "Sigma"]
 
 WHOLE = "Selected dates (Start date to End date)"
 KNOWN = "Only what was known on that day"
@@ -209,17 +217,26 @@ def zone_scores(category: str, day, basis: str, span: tuple, stamp: tuple) -> pd
 # ---------------------------------------------------------------- pick
 
 def rank_schemes(category: str, day: pd.Timestamp, basis: str = WHOLE, span: tuple = ()) -> pd.DataFrame:
-    """Every scheme on a day, best pick first."""
+    """Every scheme on a day, best pick first. Only rows with "Can be picked" = Yes may be bought."""
     return _rank(category, day, basis, span, data_stamp())
 
 
 @st.cache_resource(show_spinner=False, max_entries=5000)
 def _schemes_on(category: str, day: pd.Timestamp, known: bool, stamp: tuple) -> pd.DataFrame:
-    """IR, sigma, zones and AUM of every scheme on a day. Does not depend on the dates picked on the
-    page, so it is kept when they change. Shared: never change it in place."""
-    d = add_zone(daily(category, known, stamp).latest(day)).reset_index(drop=True)
+    """Zone of every scheme in the month of the day and in the months before it (LOOKBACK in all): one
+    row per scheme and month. IR and sigma are monthly averages, as in Pivot 1; the month of the day
+    is averaged only up to that day. A scheme with no IR now is left out, because it cannot be bought.
+    Does not depend on the dates picked on the page. Shared: never change it in place."""
+    h = daily(category, known, stamp)
+    first = day.to_period("M") - (LOOKBACK - 1)
+    lo = np.searchsorted(h.sorted_dates, first.start_time.to_datetime64(), side="left")
+    hi = np.searchsorted(h.sorted_dates, day.to_datetime64(), side="right")
+    t = h.table.iloc[h.by_date[lo:hi]]
+    t = t[t["Scheme"].isin(h.latest(day)["Scheme"])]
+    d = (t.groupby(["Scheme", t["Date"].dt.to_period("M").rename("Month")])[["IR", "Sigma"]].mean().reset_index())
+    d["Months back"] = [(day.to_period("M") - m).n for m in d["Month"]]
     d["AUM (₹ crore)"] = d["Scheme"].map(load_aum().loc[category]["AUM"])
-    return d[["Scheme", "IR", "Sigma", "Sigma zone", "IR zone", "AUM (₹ crore)"]]
+    return add_zone(d)
 
 
 @st.cache_data(show_spinner=False, max_entries=5000)
@@ -227,20 +244,24 @@ def _rank(category: str, day: pd.Timestamp, basis: str, span: tuple, stamp: tupl
     known = basis == KNOWN
     d = _schemes_on(category, day, known, stamp)
     if d.empty:
-        return d
+        return pd.DataFrame(columns=RANK_COLUMNS)
     z = zone_scores(category, day if known else None, basis, span, stamp)
     grid = z.to_numpy()
     row, col = z.index.get_indexer(d["Sigma zone"]), z.columns.get_indexer(d["IR zone"])
-    zone, by_sigma, by_ir = grid[row, col], grid[row, -1], grid[-1, col]
-    aum = d["AUM (₹ crore)"].to_numpy(float)
-    # highest first; the last key counts most. Rounding stops tiny float differences from breaking a real tie
-    order = np.lexsort((-np.nan_to_num(aum), -by_ir.round(9), -by_sigma.round(9), -zone.round(9)))
-    out = d.iloc[order].reset_index(drop=True)
-    out.insert(0, "Pick order", range(1, len(d) + 1))
-    out.insert(6, "Zone score", zone[order])
-    out.insert(7, "σ row total", by_sigma[order])
-    out.insert(8, "IR column total", by_ir[order])
-    return out
+    # rounding stops tiny float differences from breaking a real tie
+    d = d.assign(**{"Zone score": grid[row, col].round(9), "σ row total": grid[row, -1].round(9),
+                    "IR column total": grid[-1, col].round(9)})
+    # best first; every scheme then keeps only its best month
+    out = d.sort_values(["Zone score", "σ row total", "IR column total", "AUM (₹ crore)", "Months back"],
+                        ascending=[False, False, False, False, True], na_position="last", kind="stable")
+    out = out.drop_duplicates("Scheme").reset_index(drop=True)
+    by_month = d.pivot(index="Scheme", columns="Months back", values="Zone score")
+    for k, name in enumerate(EDGE_COLUMNS):
+        out[name] = out["Scheme"].map(by_month[k]) if k in by_month else np.nan
+    out["Best month"] = out["Month"].dt.strftime("%b %Y")
+    out["Can be picked"] = np.where(out["Zone score"] > MIN_EDGE, "Yes", "No")
+    out["Pick order"] = range(1, len(out) + 1)
+    return out[RANK_COLUMNS]
 
 
 # ---------------------------------------------------------------- page

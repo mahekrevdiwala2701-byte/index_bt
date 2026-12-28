@@ -40,6 +40,12 @@ PAGES = {
     "Portfolio_copy": portfolio_copy,
 }
 
-for tab, page in zip(st.tabs(list(PAGES)), PAGES.values()):
-    with tab:
-        page.render(oldest_first)
+# Only the chosen page is loaded, so a slow or broken page cannot leave the others blank.
+name = st.radio("Page", list(PAGES), horizontal=True, key="page")
+st.divider()
+try:
+    with st.spinner(f"Loading {name}..."):
+        PAGES[name].render(oldest_first)
+except Exception as e:                                           # noqa: BLE001
+    st.error(f"{name} could not be loaded. The details are below.")
+    st.exception(e) 

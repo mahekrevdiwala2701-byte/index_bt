@@ -20,7 +20,7 @@ import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
 from common import CHANNEL_WIDTH, WEEKS_1Y, make_signal  # noqa: E402
 from dashboard import INDICES, WEIGHT_SCHEMES  # noqa: E402
-from portfolio import (WEEKS_PER_YEAR, build_targets, drawdown, inr, load_tri, metrics,  # noqa: E402
+from portfolio import (TRI_FILE, WEEKS_PER_YEAR, build_targets, drawdown, inr, load_tri, metrics,  # noqa: E402
                        rebalance_bars, tri_curve, yearly_returns)
 
 # ---------------------------------------------------------------- settings (not shown to the client)
@@ -37,7 +37,10 @@ LAG = 1                     # trade one week after the signal, as in the backend
 MIN_DAYS = 365              # yearly figures mean little on a shorter period
 
 FUND, INDEX, BENCH = "MF portfolio", "Index only", "Nifty 500 TRI"
-COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5"}
+# other total return indices on the growth chart and in the table: name -> index in the backend
+TRI_LINES = {"Nifty 100 TRI": "Nifty", "Midcap 100 TRI": "Midcap", "Smallcap 100 TRI": "Smallcap"}
+COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5",
+           "Nifty 100 TRI": "#12a594", "Midcap 100 TRI": "#8e4ec6", "Smallcap 100 TRI": "#d6409f"}
 ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
@@ -88,6 +91,12 @@ def ratios(curves: dict) -> dict:
     return out
 
 
+def weekly_tri(index: str) -> pd.Series:
+    """Last value of each week of one TRI file in data/, indexed by week as load_tri() does."""
+    d = pd.read_csv(TRI_FILE.parent / mfp.INDEX_TRI[index], parse_dates=["Date"]).dropna().sort_values("Date")
+    return d.groupby(d["Date"].dt.to_period("W"))["TRI"].last().astype(float)
+
+
 @st.cache_data(show_spinner=False, max_entries=50, ttl=3600)
 def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     prices, data = inputs()
@@ -102,21 +111,23 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     index_eq = mfp.run(px, targets, mfp.index_picker, COST, AMOUNT, yearly_switch=False)[0]
     tri, error = load_tri()
     bench = None if tri is None else tri_curve(prices, tri, min(targets), COST, AMOUNT)
-    if bench is None or any(c.isna().any() for c in (eq, index_eq, bench)):
-        raise ValueError(f"missing prices or benchmark ({error})")
     curves = {FUND: eq, INDEX: index_eq, BENCH: bench}
+    for name, index in TRI_LINES.items():               # same money, bought once on the first day and held
+        curves[name] = tri_curve(prices, weekly_tri(index), min(targets), COST, AMOUNT)
+    if any(c is None or c.isna().any() for c in curves.values()):
+        raise ValueError(f"missing prices or benchmark ({error})")
     return {"curves": curves, "held": held, "ratios": ratios(curves)}
 
 
 # ---------------------------------------------------------------- charts
 
-def colour_by_line():
+def colour_by_line(names):
     return alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
-                     scale=alt.Scale(domain=list(COLOURS), range=list(COLOURS.values())))
+                     scale=alt.Scale(domain=list(names), range=[COLOURS[n] for n in names]))
 
 
 def line_chart(curves: dict, axis: alt.Axis, text, height: int):
-    """Lines with one tooltip that shows both values of the week."""
+    """Lines with one tooltip that shows every value of the week."""
     wide = pd.DataFrame(curves).rename_axis("Date").reset_index()
     long = wide.melt("Date", list(curves)[::-1], var_name="Line", value_name="Value")   # portfolio drawn on top
     for n in curves:
@@ -124,7 +135,7 @@ def line_chart(curves: dict, axis: alt.Axis, text, height: int):
     x = alt.X("Date:T", title=None, axis=alt.Axis(grid=False))
     lines = alt.Chart(long).mark_line(strokeWidth=2).encode(
         x=x, y=alt.Y("Value:Q", title=None, axis=axis),
-        color=colour_by_line())
+        color=colour_by_line(curves))
     near = alt.selection_point(nearest=True, on="pointerover", fields=["Date"], empty=False, clear="pointerout")
     rule = alt.Chart(wide).mark_rule(color="#8b95a5").encode(
         x=x, opacity=alt.condition(near, alt.value(0.7), alt.value(0)),
@@ -139,7 +150,7 @@ def yearly_chart(yearly: pd.DataFrame):
         x=alt.X("Year:O", title=None, axis=alt.Axis(labelAngle=0)),
         xOffset=alt.XOffset("Line:N", sort=list(COLOURS)),
         y=alt.Y("Return:Q", title=None, axis=alt.Axis(format=".0%", tickCount=5)),
-        color=colour_by_line(),
+        color=colour_by_line(yearly.columns),
         tooltip=["Year:O", alt.Tooltip("Line:N", title="Series"), alt.Tooltip("Return:Q", format=".1%")],
     ).properties(height=300), width="stretch")
 
@@ -174,6 +185,7 @@ def holdings_chart(held: pd.DataFrame):
 
 def show(res: dict, scheme: str) -> None:
     curves, held, stats = res["curves"], res["held"], res["ratios"]
+    main_lines = {n: curves[n] for n in (FUND, INDEX, BENCH)}   # the smaller charts stay readable with 3 lines
     me, idx, ref = stats[FUND], stats[INDEX], stats[BENCH]
     eq = curves[FUND]
     st.markdown(f"### {inr(AMOUNT)} would have become {inr(me['Final value'])}")
@@ -207,16 +219,17 @@ def show(res: dict, scheme: str) -> None:
                            | {name: f.format(m[key]) if pd.notna(m.get(key)) else "—" for name, key, f in cols}
                            for m in stats.values()], index=list(stats)))
     st.caption(f"{INDEX} uses the same weights and dates, but buys the Nifty 100, Midcap 100 and Smallcap 100 "
-               "indices (dividends included) and gold instead of funds.")
+               "indices (dividends included) and gold instead of funds. "
+               "The TRI lines put all the money in that one index on the first day and hold it.")
 
     left, right = st.columns(2, gap="large")
     with left:
         st.markdown("#### Return in each year")
-        yearly_chart(yearly_returns(curves, AMOUNT) / 100)
+        yearly_chart(yearly_returns(main_lines, AMOUNT) / 100)
         st.caption("The first and last years may be part years.")
     with right:
         st.markdown("#### Fall from the previous high")
-        line_chart({n: drawdown(s, AMOUNT) / 100 for n, s in curves.items()}, 
+        line_chart({n: drawdown(s, AMOUNT) / 100 for n, s in main_lines.items()},
                    alt.Axis(tickCount=5, format=".0%"), "{:.1%}".format, 300)
 
     st.markdown(f"#### Funds held on {eq.index[-1]:%d %b %Y}")
@@ -252,7 +265,7 @@ def main() -> None:
 
     with st.form("choose"):
         c1, c2, c3, c4 = st.columns([1, 1, 1.2, 1], vertical_alignment="bottom")
-        start = c1.date_input("Start date", date(2018, 4, 1), min_value=mfp.HISTORY_START, max_value=last,
+        start = c1.date_input("Start date", mfp.HISTORY_START, min_value=mfp.HISTORY_START, max_value=last,
                               format="DD/MM/YYYY")
         end = c2.date_input("End date", last, min_value=mfp.HISTORY_START, max_value=last, format="DD/MM/YYYY")
         names = {name.split(" (")[0]: name for name in WEIGHT_SCHEMES}

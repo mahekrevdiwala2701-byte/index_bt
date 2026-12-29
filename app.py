@@ -54,9 +54,9 @@ COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5",
            "Nifty 100 TRI": "#12a594", "Midcap 100 TRI": "#8e4ec6", "Smallcap 100 TRI": "#d6409f"}
 # doubling rule, same as the "Nifty TRI Doubling Comparison" sheet
 MULTIPLE = 2.0              # 2 = double
-MIN_DOUBLED = 0.95          # the chart leaves out a year in which fewer start dates than this have doubled
+MIN_DOUBLED = 0.95          # below this share of start dates doubled, a figure is not final
 OURS = "Our portfolio"      # the INDEX line: the indices and gold, held by the signals
-DOUBLE_COLOURS = {OURS: COLOURS[INDEX], **{n: COLOURS[n] for n in TRI_LINES}, "Gold": "#a67c00"}
+DOUBLE_LINES = [OURS, *TRI_LINES, "Gold"]
 ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
@@ -204,52 +204,64 @@ def yearly_chart(yearly: pd.DataFrame):
     ).properties(height=300), width="stretch")
 
 
+@st.fragment                                    # choosing a year does not rerun the rest of the page
 def doubling_section(d: pd.DataFrame):
-    st.markdown("#### Years to double, by start year")
-    names = list(DOUBLE_COLOURS)
-    shown = d[d["Share"] >= MIN_DOUBLED]
-    if shown.empty:
-        st.info("The chosen period is too short: no start year has doubled yet.")
-    else:
-        base = alt.Chart(shown).encode(
-            x=alt.X("Year:O", title=None, axis=alt.Axis(labelAngle=0)),
-            xOffset=alt.XOffset("Line:N", sort=names, scale=alt.Scale(domain=names)),
-            y=alt.Y("Years:Q", title="Years to double", axis=alt.Axis(tickCount=5)),
-            tooltip=[alt.Tooltip("Year:O", title="Start year"), alt.Tooltip("Line:N", title="Series"),
-                     alt.Tooltip("Years:Q", title="Average years", format=".1f"),
-                     alt.Tooltip("Share:Q", title="Start dates doubled", format=".0%")])
-        chart = base.mark_bar(cornerRadiusEnd=2).encode(
-            color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
-                            scale=alt.Scale(domain=names, range=list(DOUBLE_COLOURS.values()))))
-        n_years = shown["Year"].nunique()
-        if n_years <= 9:                                        # with more years the numbers would overlap
-            # a number starts at the left edge of its bar; dx moves it to the middle (half a bar at full width)
-            chart += base.mark_text(dx=67 / n_years, dy=-6, fontSize=10, color="#64748b").encode(text=alt.Text("Years:Q", format=".1f"))
-        st.altair_chart(chart.properties(height=340), width="stretch")
-    st.caption("A shorter bar doubled faster. A bar is missing when fewer than "
-               f"{MIN_DOUBLED:.0%} of that year's start dates have doubled so far.")
-
+    st.markdown("#### How many years to double the money?")
+    names = DOUBLE_LINES
     years = d.pivot(index="Year", columns="Line", values="Years")[names]
     share = d.pivot(index="Year", columns="Line", values="Share")[names]
+    if not (share > 0).any().any():
+        st.info("The chosen period is too short: nothing has doubled yet.")
+        return
 
-    def cell(y, n):
-        if share.loc[y, n] == 0:
-            return "Not yet"
-        part = "" if share.loc[y, n] == 1 else f" ({int(share.loc[y, n] * 100)}% doubled)"
-        return f"{years.loc[y, n]:.1f}{part}"
+    # the average uses only start years that are complete for every line, so all lines are compared fairly
+    full = years[(share == 1).all(axis=1)]
+    average = f"Average of {full.index.min()} to {full.index.max()}" if len(full) else None
+    options = [average] if average else []
+    options += [str(y) for y in years.index if (share.loc[y] > 0).any()]
+    pick = st.selectbox("Money invested in", options, width=260)
+    if pick == average:
+        value, done = full.mean(), pd.Series(1.0, index=names)
+    else:
+        value, done = years.loc[int(pick)], share.loc[int(pick)]
 
-    table = pd.DataFrame([{n: cell(y, n) for n in names} for y in years.index], index=years.index.astype(str))
-    ok = years.where(share >= MIN_DOUBLED)
-    table["Fastest"] = [ok.loc[y].idxmin() if ok.loc[y].notna().any() else "—" for y in years.index]
-    full = years[(share == 1).all(axis=1)]                      # only years that are complete for every line
-    if len(full):
-        table.loc["Average*"] = [*(f"{v:.1f}" for v in full.mean()), full.mean().idxmin()]
-    st.table(table.rename_axis("Start year"))
-    st.caption("Every date in a year is a separate start; the figure is the average time until the value first "
-               f"reached {MULTIPLE:g} times the start value. {OURS} is the \"{INDEX}\" line above: indices and gold "
-               "bought by the signals. It and gold use weekly values, the TRI indices use every trading day."
-               + (f" *Only the {len(full)} start years in which every start date of all lines has doubled."
-                  if len(full) else ""))
+    def label(n):
+        if done[n] == 0:
+            return "Not doubled yet"
+        return f"{value[n]:.1f} years" + ("" if done[n] == 1 else f" ({int(done[n] * 100)}% of start dates doubled)")
+
+    b = pd.DataFrame({"Line": names, "Years": [0 if done[n] == 0 else value[n] for n in names],
+                      "Label": [label(n) for n in names], "Ours": [n == OURS for n in names],
+                      "Final": [done[n] >= MIN_DOUBLED for n in names]})
+    # finished ones first, fastest on top; then the unfinished ones; "not yet" last
+    b["Order"] = [(not f, y == 0, y) for f, y in zip(b["Final"], b["Years"])]
+    b = b.sort_values("Order").drop(columns="Order")
+    base = alt.Chart(b).encode(
+        y=alt.Y("Line:N", title=None, sort=list(b["Line"]), axis=alt.Axis(labelFontSize=14, labelLimit=200)),
+        x=alt.X("Years:Q", axis=None, scale=alt.Scale(domain=[0, b["Years"].max() * 1.35])))
+    bars = base.mark_bar(cornerRadiusEnd=4, height=26).encode(
+        color=alt.condition("datum.Ours", alt.value(COLOURS[INDEX]), alt.value("#94a3b8")),
+        opacity=alt.condition("datum.Final", alt.value(1), alt.value(0.4)))
+    text = base.mark_text(align="left", dx=8, fontSize=14, color="#334155").encode(text="Label:N")
+    st.altair_chart((bars + text).properties(height=230), width="stretch")
+    st.caption("Shorter bar = money doubled faster." + ("" if b["Final"].all() else
+               " A light bar is not final: some start dates of that year have not doubled yet."))
+
+    with st.expander("See every year"):
+        def cell(y, n):
+            if share.loc[y, n] == 0:
+                return "Not yet"
+            return f"{years.loc[y, n]:.1f}" + ("" if share.loc[y, n] >= MIN_DOUBLED else "*")
+
+        table = pd.DataFrame([{n: cell(y, n) for n in names} for y in years.index],
+                             index=pd.Index(years.index.astype(str), name="Start year"))
+        best = years.where(share >= MIN_DOUBLED).eq(years.where(share >= MIN_DOUBLED).min(axis=1), axis=0).to_numpy()
+        st.table(table.style.apply(lambda _: np.where(best, "background-color:#dcfce7; font-weight:600", ""), axis=None))
+        st.caption(f"Years to double. Green = fastest that year. * = not final: under {MIN_DOUBLED:.0%} of the start "
+                   "dates have doubled so far, so it is not compared.")
+    st.caption(f"Each date in a year is a separate start, and the figure is their average time to reach {MULTIPLE:g} times "
+               f"the start value. {OURS} is the \"{INDEX}\" line above: indices and gold bought by the signals. "
+               "It and gold use weekly values, the TRI indices use every trading day.")
 
 
 def admin_password() -> str:

@@ -17,6 +17,7 @@ import portfolio_copy  # noqa: E402
 import mf_rank  # noqa: E402
 import mf_zone  # noqa: E402
 import mf_portfolio  # noqa: E402
+import mf_backend  # noqa: E402
 
 order = st.radio("Date order", ["Oldest first", "Newest first"], horizontal=True)
 oldest_first = order == "Oldest first"
@@ -27,6 +28,7 @@ PAGES = {
     "Signal Dashboard": dashboard,
     "Portfolio": portfolio,
     "MF Portfolio": mf_portfolio,
+    "MF Backend": mf_backend,
     "MF Zone Pivots": mf_zone,
     "MF Daily Rank": mf_rank,
     "Midcap / Smallcap": midcap_smallcap,
@@ -48,4 +50,4 @@ try:
         PAGES[name].render(oldest_first)
 except Exception as e:                                           # noqa: BLE001
     st.error(f"{name} could not be loaded. The details are below.")
-    st.exception(e) 
+    st.exception(e)

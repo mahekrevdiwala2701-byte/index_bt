@@ -1,23 +1,25 @@
-"""Client dashboard: pick dates and weights, press the button, see the MF portfolio result.
+"""Client dashboard. Shows the results of the portfolio, without the method behind it.
 
 Run with:  streamlit run app.py   (or double-click run_dashboard.bat)
 
-The internal tabs are in admin_app.py. The "Admin app" button opens them in the same window.
-If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
-the internal tabs open only on this computer (localhost), never online. All portfolio rules
-come from the existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); nothing is copied here.
+The page gets results only: values, returns and the funds held now. No signals, weights, scores, trades or
+reasons are sent to the browser. The internal tabs are in admin_app.py, behind the "Team login" button at the
+bottom. If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
+the internal tabs open only on this computer (localhost), never online. All portfolio rules come from the
+existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); nothing is copied here.
 """
 import hmac
+import io
+import json
 import logging
 import runpy
 import time
-from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import altair as alt
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 
 if st.session_state.get("open_admin"):              # set only by admin_gate() below
@@ -29,36 +31,27 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
 
 import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
-from common import CHANNEL_WIDTH, WEEKS_1Y, make_signal  # noqa: E402
-from dashboard import INDICES, WEIGHT_SCHEMES  # noqa: E402
-from portfolio import (TRI_FILE, WEEKS_PER_YEAR, build_targets, drawdown, inr, load_tri, metrics,  # noqa: E402
-                       rebalance_bars, tri_curve, yearly_returns)
+from common import CHANNEL_WIDTH, GOLD_SHEET_ID, WEEKS_1Y, make_signal  # noqa: E402
+from dashboard import WEIGHT_SCHEMES  # noqa: E402
+from portfolio import TRI_FILE, build_targets, rebalance_bars  # noqa: E402
 
 # ---------------------------------------------------------------- settings (not shown to the client)
 
 # True  = every decision uses only what was known on that date. Safe to show to a client.
-# False = the default settings of the MF Portfolio tab, which also use later data, so results
-#         look better than anyone could have got. The page then says so.
-ONLY_KNOWN_DATA = False
+# False = the signals and fund scores also use later data, so results look better than anyone could
+#         have got. The page then shows a warning at the top.
+ONLY_KNOWN_DATA = True
 
-AMOUNT = 100_000            # ₹ invested on the start date
+START = mfp.HISTORY_START
+SCHEME = next(iter(WEIGHT_SCHEMES))     # the default weights of the backend
 COST = 0.0                  # share of every rupee bought or sold, e.g. 0.001 = 0.1%
-RISK_FREE = 0.06            # used by Sharpe, Sortino and alpha
 LAG = 1                     # trade one week after the signal, as in the backend
-MIN_DAYS = 365              # yearly figures mean little on a shorter period
-
-FUND, INDEX, BENCH = "MF portfolio", "Index only", "Nifty 500 TRI"
-# other total return indices on the growth chart and in the table: name -> index in the backend
-TRI_LINES = {"Nifty 100 TRI": "Nifty", "Midcap 100 TRI": "Midcap", "Smallcap 100 TRI": "Smallcap"}
-COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5",
-           "Nifty 100 TRI": "#12a594", "Midcap 100 TRI": "#6e3fc0", "Smallcap 100 TRI": "#d6409f"}
-# doubling rule, same as the "Nifty TRI Doubling Comparison" sheet
-MULTIPLE = 2.0              # 2 = double
 MIN_DOUBLED = 0.95          # below this share of start dates doubled, a figure is not final
-OURS = "Our portfolio"      # the INDEX line: the indices and gold, held by the signals
-DOUBLE_LINES = [OURS, *TRI_LINES, "Gold"]
-COLOURS |= {OURS: COLOURS[INDEX], "Gold": "#b58900"}
-EVERY_YEAR = "Every year"   # first choice in the doubling section: all start years in one chart
+GOLD_DAILY_GID = 0          # daily GOLDBEES tab in the gold Google Sheet
+STORMS = 6                  # how many market falls to show
+
+OURS, BENCH = "Our portfolio", "Nifty 500"
+TRI_LINES = {"Nifty 100": "nifty100_tri.csv", "Midcap 100": "midcap100_tri.csv", "Smallcap 100": "smallcap100_tri.csv"}
 ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
@@ -84,221 +77,270 @@ def signals_known_then(data: dict) -> dict:
     return out
 
 
+def read_tri(file: str) -> pd.Series:
+    d = pd.read_csv(TRI_FILE.parent / file, parse_dates=["Date"]).dropna().drop_duplicates("Date", keep="last")
+    return d.set_index("Date")["TRI"].astype(float).sort_index()
+
+
+def daily_gold(weekly: pd.Series) -> pd.Series:
+    """Daily gold price. If the daily tab cannot be read, the weekly price is used."""
+    try:
+        r = requests.get(f"https://docs.google.com/spreadsheets/d/{GOLD_SHEET_ID}/export",
+                         params={"format": "csv", "gid": GOLD_DAILY_GID}, timeout=30)
+        r.raise_for_status()
+        d = pd.read_csv(io.StringIO(r.content.decode("utf-8")), header=None, names=range(26), dtype=str)[[0, 1]]
+        day = pd.to_datetime(d[0], format="mixed", errors="coerce").dt.normalize()
+        price = pd.to_numeric(d[1].str.replace(",", "", regex=False), errors="coerce")
+        s = pd.Series(price.to_numpy(), index=day)
+        s = s[s.index.notna() & s.notna()]
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        both = pd.concat([weekly, s], axis=1, join="inner")
+        if len(both) < 0.9 * len(weekly) or ((both.iloc[:, 0] / both.iloc[:, 1] - 1).abs() > 0.01).any():
+            raise ValueError("daily and weekly gold prices do not agree")
+        return pd.concat([s[~s.index.isin(weekly.index)], weekly]).sort_index()
+    except Exception:                                            # noqa: BLE001
+        logging.exception("client dashboard: daily gold not available, weekly prices used")
+        return weekly
+
+
+def daily_value(px, trades: pd.DataFrame, eq: pd.Series, tri: dict, gold: pd.Series) -> pd.Series:
+    """The backend values the portfolio once a week. Same holdings, valued on every trading day."""
+    days = tri["Nifty 100"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
+    index_line = {"Nifty": "Nifty 100", "Midcap": "Midcap 100", "Smallcap": "Smallcap 100"}
+    total = pd.Series(0.0, index=days)
+    for (index, scheme), t in trades.groupby(["Index", "Scheme"]):
+        price = px.get(index, scheme)[t["_bar"].to_numpy()]
+        net = np.where(t["Action"].str.startswith("BUY"), 1 - COST, -1)
+        units = pd.Series(net * t["Amount"].to_numpy() / price, index=t["Date"].to_numpy()).groupby(level=0).sum()
+        units = units.reindex(days, fill_value=0.0).cumsum()
+        if index == "Gold":
+            s = gold
+        elif scheme == mfp.INDEX_FUND[index]:
+            s = tri[index_line[index]]
+        else:
+            s = px.navs[mfp.CATEGORY[index]][scheme].dropna()
+        total += units.where(units.abs() > 1e-7, 0.0) * s.reindex(days, method="ffill").fillna(0.0)
+    if (total.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
+        raise ValueError("daily and weekly portfolio values do not agree")
+    return total
+
+
+def fund_name(name: str) -> str:
+    """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
+    if name == mfp.GOLD:
+        return "Gold ETF (GOLDBEES)"
+    name = name.split(" (")[0]
+    if name.isupper():
+        keep = {"SBI", "BNP", "OF", "HDFC", "UTI", "ITI", "DSP", "LIC", "MF", "TRUSTMF"}
+        name = " ".join(w if w in keep else w.capitalize() for w in name.split()).replace(" OF ", " of ")
+    return name
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def inputs() -> tuple:
+def calculate(stamp: tuple) -> dict:
+    """{"nav": one column per line, every trading day, first day = 100; "held": funds held at the end}"""
     prices, data, _ = mfp.index_inputs()
-    return prices, signals_known_then(data) if ONLY_KNOWN_DATA else data
-
-
-def ratios(curves: dict) -> dict:
-    """{line: {measure: value}} from weekly values. Alpha, beta and information ratio are against BENCH."""
-    rf = RISK_FREE / WEEKS_PER_YEAR
-    b = curves[BENCH].pct_change().dropna()
-    out = {}
-    for name, eq in curves.items():
-        r = eq.pct_change().dropna()
-        m = metrics(eq, AMOUNT, RISK_FREE)
-        downside = np.sqrt((np.minimum(r - rf, 0) ** 2).mean() * WEEKS_PER_YEAR)
-        m["Sortino"] = (r.mean() * WEEKS_PER_YEAR - RISK_FREE) / downside
-        m["Beta"] = r.cov(b) / b.var()
-        if name != BENCH:
-            m["Alpha %"] = ((r.mean() - rf) - m["Beta"] * (b.mean() - rf)) * WEEKS_PER_YEAR * 100
-            gap = r - b
-            m["Information ratio"] = gap.mean() * WEEKS_PER_YEAR / (gap.std() * np.sqrt(WEEKS_PER_YEAR))
-        out[name] = m
-    return out
-
-
-def daily_tri(index: str) -> pd.Series:
-    """Every trading day of one TRI file in data/."""
-    d = pd.read_csv(TRI_FILE.parent / mfp.INDEX_TRI[index], parse_dates=["Date"]).dropna().sort_values("Date")
-    return d.set_index("Date")["TRI"].astype(float)
-
-
-def weekly_tri(index: str) -> pd.Series:
-    """Last value of each week, indexed by week as load_tri() does."""
-    d = daily_tri(index)
-    return d.groupby(d.index.to_period("W")).last()
-
-
-def days_to_double(s: pd.Series) -> pd.Series:
-    """For every start date: calendar days until the first later date on which the value is MULTIPLE times
-    the start value. NaN = not reached yet."""
-    v, day = s.to_numpy(float), s.index.to_numpy()
-    out = np.full(len(v), np.nan)
-    for i in range(len(v) - 1):
-        hit = v[i + 1:] >= MULTIPLE * v[i]
-        j = hit.argmax()
-        if hit[j]:
-            out[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D")
-    return pd.Series(out, index=s.index)
-
-
-def doubling_by_year(lines: dict) -> pd.DataFrame:
-    """One row per line and start year: average years to double (only starts that did) and share doubled."""
-    rows = []
-    for name, s in lines.items():
-        days = days_to_double(s)
-        g = days.groupby(days.index.year)
-        rows.append(pd.DataFrame({"Line": name, "Years": g.mean() / 365, "Share": g.count() / g.size()}))
-    return pd.concat(rows).rename_axis("Year").reset_index()
-
-
-@st.cache_data(show_spinner=False, max_entries=50, ttl=3600)
-def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
-    prices, data = inputs()
+    if ONLY_KNOWN_DATA:
+        data = signals_known_then(data)
+    end = min(prices["Date"].iloc[-1].date(), mf_zone.last_ir_day())
     prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
-    bars = rebalance_bars(prices["Date"], pd.Timestamp(start), 0)
-    targets, _ = build_targets(data, prices, bars, LAG, only_on_change=True, rank_w=rank_w)
-    if not targets:
-        raise ValueError("no week with all 6 signals")
+    targets, _ = build_targets(data, prices, rebalance_bars(prices["Date"], pd.Timestamp(START), 0), LAG,
+                               only_on_change=True, rank_w=WEIGHT_SCHEMES[SCHEME])
     basis = mf_zone.KNOWN if ONLY_KNOWN_DATA else mf_zone.WHOLE
     px = mfp.Prices(prices)
-    eq, _, held = mfp.run(px, targets, mfp.zone_picker(basis, (start, end)), COST, AMOUNT)
-    index_eq = mfp.run(px, targets, mfp.index_picker, COST, AMOUNT, yearly_switch=False)[0]
-    tri, error = load_tri()
-    bench = None if tri is None else tri_curve(prices, tri, min(targets), COST, AMOUNT)
-    curves = {FUND: eq, INDEX: index_eq, BENCH: bench}
-    for name, index in TRI_LINES.items():               # same money, bought once on the first day and held
-        curves[name] = tri_curve(prices, weekly_tri(index), min(targets), COST, AMOUNT)
-    if any(c is None or c.isna().any() for c in curves.values()):
-        raise ValueError(f"missing prices or benchmark ({error})")
-    # the TRI files have every trading day; the portfolio and gold have one value a week
-    first, last = eq.index[0], eq.index[-1]
-    double = {OURS: index_eq, **{n: daily_tri(i).loc[first:last] for n, i in TRI_LINES.items()},
-              "Gold": prices.set_index("Date")["Gold"].astype(float).loc[first:last]}
-    return {"curves": curves, "held": held, "ratios": ratios(curves), "doubling": doubling_by_year(double)}
+    eq, trades, held = mfp.run(px, targets, mfp.zone_picker(basis, (START, end)), COST, 100_000)
+    tri = {n: read_tri(f) for n, f in TRI_LINES.items()} | {BENCH: read_tri(TRI_FILE.name)}
+    gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
+    nav = pd.DataFrame({OURS: daily_value(px, trades, eq, tri, gold)})
+    for n in (BENCH, *TRI_LINES):
+        nav[n] = tri[n].reindex(nav.index, method="ffill")
+    nav["Gold"] = gold.reindex(nav.index, method="ffill")
+    if nav.isna().any().any():
+        raise ValueError("a line has missing prices")
+    nav = nav / nav.iloc[0] * 100
+    held = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name),
+                         "Share": held["Weight %"] / 100})
+    held = held.groupby(["Type", "Fund"], as_index=False)["Share"].sum()      # nothing about why or when is kept
+    return {"nav": nav, "held": held}
 
 
-# ---------------------------------------------------------------- charts
-
-def colour_by_line(names):
-    return alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
-                     scale=alt.Scale(domain=list(names), range=[COLOURS[n] for n in names]))
+def years_between(a, b) -> float:
+    return (b - a).days / 365.25
 
 
-def line_chart(curves: dict, axis: alt.Axis, text, height: int):
-    """Lines with one tooltip that shows every value of the week."""
-    wide = pd.DataFrame(curves).rename_axis("Date").reset_index()
-    long = wide.melt("Date", list(curves)[::-1], var_name="Line", value_name="Value")   # portfolio drawn on top
-    for n in curves:
-        wide[n] = wide[n].map(text)
-    x = alt.X("Date:T", title=None, axis=alt.Axis(grid=False))
-    lines = alt.Chart(long).mark_line(strokeWidth=2).encode(
-        x=x, y=alt.Y("Value:Q", title=None, axis=axis),
-        color=colour_by_line(curves))
-    near = alt.selection_point(nearest=True, on="pointerover", fields=["Date"], empty=False, clear="pointerout")
-    rule = alt.Chart(wide).mark_rule(color="#8b95a5").encode(
-        x=x, opacity=alt.condition(near, alt.value(0.7), alt.value(0)),
-        tooltip=[alt.Tooltip("Date:T", format="%d %b %Y"),
-                 *[alt.Tooltip(f"{n}:N") for n in curves]]).add_params(near)
-    st.altair_chart((lines + rule).properties(height=height), width="stretch")
+def cagr(s: pd.Series) -> float:
+    return (s.iloc[-1] / s.iloc[0]) ** (1 / years_between(s.index[0], s.index[-1])) - 1
 
 
-def yearly_chart(yearly: pd.DataFrame):
-    long = yearly.reset_index().melt("Year", var_name="Line", value_name="Return")
-    st.altair_chart(alt.Chart(long).mark_bar(cornerRadiusEnd=3).encode(
-        x=alt.X("Year:O", title=None, axis=alt.Axis(labelAngle=0)),
-        xOffset=alt.XOffset("Line:N", sort=list(COLOURS)),
-        y=alt.Y("Return:Q", title=None, axis=alt.Axis(format=".0%", tickCount=5)),
-        color=colour_by_line(yearly.columns),
-        tooltip=["Year:O", alt.Tooltip("Line:N", title="Series"), alt.Tooltip("Return:Q", format=".1%")],
-    ).properties(height=300), width="stretch")
+def fall(s: pd.Series) -> pd.Series:
+    return s / s.cummax() - 1
 
 
-def every_year_chart(years: pd.DataFrame, share: pd.DataFrame):
-    """All start years in one chart: a group of bars per year, one bar per line. Light = not final, no bar = not yet."""
-    long = years.reset_index().melt("Year", var_name="Line", value_name="Years")
-    long["Share"] = share.reset_index().melt("Year", value_name="Share")["Share"]
-    long = long[long["Share"] > 0]
-    long["Final"] = long["Share"] >= MIN_DOUBLED
-    st.altair_chart(alt.Chart(long).mark_bar(cornerRadiusEnd=2).encode(
-        x=alt.X("Year:O", title="Year the money was invested", axis=alt.Axis(labelAngle=0),
-                scale=alt.Scale(paddingInner=0.25)),
-        xOffset=alt.XOffset("Line:N", sort=list(years.columns), scale=alt.Scale(paddingInner=0.1)),
-        y=alt.Y("Years:Q", title="Years to double", axis=alt.Axis(tickCount=5)),
-        color=colour_by_line(years.columns),
-        opacity=alt.condition("datum.Final", alt.value(1), alt.value(0.35)),
-        tooltip=[alt.Tooltip("Year:O", title="Invested in"), alt.Tooltip("Line:N", title="Series"),
-                 alt.Tooltip("Years:Q", title="Years to double", format=".1f"),
-                 alt.Tooltip("Share:Q", title="Start dates doubled", format=".0%")],
-    ).properties(height=380), width="stretch")
-    notes = ["Shorter bar = money doubled faster."]
-    if not long["Final"].all():
-        notes.append("A light bar is not final: some start dates of that year have not doubled yet, "
-                     "so the final figure is likely to be longer.")
-    if (share == 0).any().any():
-        notes.append("No bar = nothing has doubled yet.")
-    st.caption(" ".join(notes))
+def trailing(nav: pd.DataFrame) -> pd.DataFrame:
+    """Return to the last day. Longer than 1 year = per year."""
+    last, rows = nav.index[-1], {}
+    for name, months in {"1 month": 1, "3 months": 3, "6 months": 6, "1 year": 12, "3 years": 36,
+                         "5 years": 60, "10 years": 120}.items():
+        since = last - pd.DateOffset(months=months)
+        if since >= nav.index[0]:
+            rows[name] = (nav.iloc[-1] / nav.loc[:since].iloc[-1]) ** (1 / max(1, months / 12)) - 1
+    rows["Since start"] = nav.apply(cagr)
+    return pd.DataFrame(rows).T
 
 
-def one_year_chart(years: pd.DataFrame, share: pd.DataFrame, pick: str, full: pd.DataFrame, average: str | None):
-    """One start year, or the average of the complete ones: one bar per line, fastest on top."""
-    names = list(years.columns)
-    if pick == average:
-        value, done = full.mean(), pd.Series(1.0, index=names)
-    else:
-        value, done = years.loc[int(pick)], share.loc[int(pick)]
-
-    def label(n):
-        if done[n] == 0:
-            return "Not doubled yet"
-        return f"{value[n]:.1f} years" + ("" if done[n] == 1 else f" ({int(done[n] * 100)}% of start dates doubled)")
-
-    b = pd.DataFrame({"Line": names, "Years": [0 if done[n] == 0 else value[n] for n in names],
-                      "Label": [label(n) for n in names], "Ours": [n == OURS for n in names],
-                      "Final": [done[n] >= MIN_DOUBLED for n in names]})
-    # finished ones first, fastest on top; then the unfinished ones; "not yet" last
-    b["Order"] = [(not f, y == 0, y) for f, y in zip(b["Final"], b["Years"])]
-    b = b.sort_values("Order").drop(columns="Order")
-    base = alt.Chart(b).encode(
-        y=alt.Y("Line:N", title=None, sort=list(b["Line"]), axis=alt.Axis(labelFontSize=14, labelLimit=200)),
-        x=alt.X("Years:Q", axis=None, scale=alt.Scale(domain=[0, b["Years"].max() * 1.35])))
-    bars = base.mark_bar(cornerRadiusEnd=4, height=26).encode(
-        color=alt.condition("datum.Ours", alt.value(COLOURS[INDEX]), alt.value("#94a3b8")),
-        opacity=alt.condition("datum.Final", alt.value(1), alt.value(0.4)))
-    text = base.mark_text(align="left", dx=8, fontSize=14, color="#334155").encode(text="Label:N")
-    st.altair_chart((bars + text).properties(height=230), width="stretch")
-    st.caption("Shorter bar = money doubled faster." + ("" if b["Final"].all() else
-               " A light bar is not final: some start dates of that year have not doubled yet."))
+def by_year(nav: pd.DataFrame) -> pd.DataFrame:
+    ends = nav.groupby(nav.index.year).last()
+    return ends / ends.shift(1).fillna(nav.iloc[0]) - 1
 
 
-@st.fragment                                    # choosing a year does not rerun the rest of the page
-def doubling_section(d: pd.DataFrame):
-    st.markdown("#### How many years to double the money?")
-    names = DOUBLE_LINES
-    years = d.pivot(index="Year", columns="Line", values="Years")[names]
-    share = d.pivot(index="Year", columns="Line", values="Share")[names]
-    if not (share > 0).any().any():
-        st.info("The chosen period is too short: nothing has doubled yet.")
-        return
+def by_month(s: pd.Series) -> pd.Series:
+    ends = s.groupby(s.index.to_period("M")).last()
+    return ends / ends.shift(1).fillna(s.iloc[0]) - 1
 
-    # the average uses only start years that are complete for every line, so all lines are compared fairly
+
+def rolling(nav: pd.DataFrame, years: int) -> pd.DataFrame:
+    """Yearly return of every possible holding period of this length, one row per start day."""
+    ends = nav.index + pd.DateOffset(years=years)
+    ok = ends <= nav.index[-1]
+    end = nav.reindex(ends[ok], method="ffill")
+    return pd.DataFrame((end.to_numpy() / nav[ok].to_numpy()) ** (1 / years) - 1, index=nav.index[ok], columns=nav.columns)
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def doubling(nav: pd.DataFrame) -> tuple:
+    """(average years to double by start year, share of start dates that doubled)."""
+    day = nav.index.to_numpy()
+    out = pd.DataFrame(np.nan, index=nav.index, columns=nav.columns)
+    for n in nav:
+        v, col = nav[n].to_numpy(), np.full(len(nav), np.nan)
+        for i in range(len(v) - 1):
+            hit = v[i + 1:] >= 2 * v[i]
+            j = hit.argmax()
+            if hit[j]:
+                col[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D") / 365
+        out[n] = col
+    g = out.groupby(out.index.year)
+    return g.mean(), g.count().div(g.size(), axis=0)
+
+
+def quarters(s: pd.Series) -> list:
+    """[(quarter start, first trading day on or after it)]"""
+    q = pd.date_range(pd.Timestamp(START), s.index[-1], freq="QS")
+    return [(d, s.index[s.index.searchsorted(d)]) for d in q]
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def quarterly_excel(s: pd.Series, amount: float) -> bytes:
+    """One column per quarter start, one row per trading day. Values only, no formulas."""
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio, engine="xlsxwriter") as xw:
+        book = xw.book
+        head = book.add_format({"bold": True, "bg_color": "#1F3A5F", "font_color": "white", "align": "center",
+                                "num_format": "dd-mmm-yyyy"})
+        day = book.add_format({"num_format": "dd-mmm-yyyy", "align": "left"})
+        money = book.add_format({"num_format": "[>=10000000]##\\,##\\,##\\,##0;[>=100000]##\\,##\\,##0;##,##0"})
+        pct = book.add_format({"num_format": "0.0%;[Red]-0.0%;0.0%", "font_color": "#15803D"})
+        plain = book.add_format({"text_wrap": True})
+        qs = quarters(s)
+        top = book.add_worksheet("Summary")
+        for k, c in enumerate(["Invested on", "Bought on", f"Value now of ₹{amount:,.0f}", "Growth", "Lowest point",
+                               "Highest point"]):
+            top.write(0, k, c, head)
+        for r, (q, b) in enumerate(qs, 1):
+            part = s.loc[b:] / s[b]
+            top.write_datetime(r, 0, q, day)
+            top.write_datetime(r, 1, b, day)
+            top.write_number(r, 2, amount * part.iloc[-1], money)
+            for k, v in enumerate([part.iloc[-1] - 1, part.min() - 1, part.max() - 1], 3):
+                top.write_number(r, k, v, pct)
+        top.freeze_panes(1, 1)
+        top.set_column(0, 5, 24)
+        for title, as_money in (("Daily value", True), ("Daily growth %", False)):
+            ws = book.add_worksheet(title)
+            ws.write(0, 0, "Invested on", head)
+            for r, d in enumerate(s.index, 1):
+                ws.write_datetime(r, 0, d, day)
+            for c, (q, b) in enumerate(qs, 1):
+                ws.write_datetime(0, c, q, head)
+                i = s.index.get_loc(b)
+                part = (s.iloc[i:] / s[b]).to_numpy()
+                ws.write_column(i + 1, c, part * amount if as_money else part - 1, money if as_money else pct)
+            ws.freeze_panes(1, 1)
+            ws.set_column(0, len(qs), 13)
+        info = book.add_worksheet("Please read")
+        info.set_column(0, 0, 110)
+        for r, x in enumerate(about_text()):
+            info.write(r, 0, x, plain)
+    return bio.getvalue()
+
+
+def storms(nav: pd.DataFrame) -> list:
+    """The deepest separate falls of the market, high to low, and what the portfolio did over the same days."""
+    s = nav[BENCH]
+    down = fall(s)
+    rows = []
+    for _, part in down[down < 0].groupby((down == 0).cumsum()[down < 0]):
+        high, low = s.index[s.index.get_loc(part.index[0]) - 1], part.idxmin()
+        after = s.index[s.index > part.index[-1]]
+        rows.append({"high": day_number(high), "low": day_number(low), "back": day_number(after[0]) if len(after) else None,
+                     "mkt": part.min(), "ours": nav[OURS][low] / nav[OURS][high] - 1,
+                     "name": "Covid crash, early 2020" if high.year == low.year == 2020 and low.month == 3 else None})
+    rows = sorted(rows, key=lambda r: r["mkt"])[:STORMS]
+    return sorted(rows, key=lambda r: r["high"])
+
+
+def day_number(day) -> int:
+    return (pd.Timestamp(day) - pd.Timestamp(0)).days
+
+
+def page_data(nav: pd.DataFrame, held: pd.DataFrame) -> dict:
+    """Everything the browser gets. Results only."""
+    two = nav[[OURS, BENCH]]
+    months = two.apply(by_month)
+    fell = months[months[BENCH] < 0].mean()
+    names = [OURS, *TRI_LINES, "Gold"]
+    years, share = doubling(nav[names])
     full = years[(share == 1).all(axis=1)]
-    average = f"Average of {full.index.min()} to {full.index.max()}" if len(full) else None
-    options = [EVERY_YEAR] + ([average] if average else [])
-    options += [str(y) for y in years.index if (share.loc[y] > 0).any()]
-    pick = st.selectbox("Money invested in", options, width=260)
-    if pick == EVERY_YEAR:
-        every_year_chart(years, share)
-    else:
-        one_year_chart(years, share, pick, full, average)
+    rolls = {n: rolling(two, n)[OURS] for n in (1, 3, 5, 7, 10)}
+    return {
+        "days": [day_number(d) for d in nav.index], "nav": {n: nav[n].round(4).tolist() for n in nav},
+        "held": held[["Type", "Fund", "Share"]].values.tolist(),
+        "cagr": two.apply(cagr).tolist(), "worst": two.apply(lambda s: fall(s).min()).tolist(),
+        "capture": {"n": int((months[BENCH] < 0).sum()), "down": fell.tolist()},
+        "years": [[int(y), *r] for y, r in zip(by_year(two).index, by_year(two).values.tolist())],
+        "months": [[p.year, p.month, v] for p, v in months[OURS].items()],
+        "trailing": [[n, *r] for n, r in zip(trailing(two).index, trailing(two).values.tolist())],
+        "rolling": [[n, r.min(), r.mean(), r.max(), (r > 0).mean()] for n, r in rolls.items() if len(r) >= 250],
+        "storms": storms(nav),
+        "doubling": {"names": names, "avg": full.mean().to_dict() if len(full) else None,
+                     "from": int(full.index.min()) if len(full) else None, "to": int(full.index.max()) if len(full) else None,
+                     "rows": [{"x": int(y), "v": [None if pd.isna(v) else v for v in years.loc[y]],
+                               "soft": [bool(s < MIN_DOUBLED) for s in share.loc[y]]} for y in years.index]},
+        "about": about_text(),
+        "warning": None if ONLY_KNOWN_DATA else "These results use some data from after each decision date. "
+                                                "An investor at the time could not have achieved them."}
 
-    with st.expander("See the numbers"):
-        def cell(y, n):
-            if share.loc[y, n] == 0:
-                return "Not yet"
-            return f"{years.loc[y, n]:.1f}" + ("" if share.loc[y, n] >= MIN_DOUBLED else "*")
 
-        table = pd.DataFrame([{n: cell(y, n) for n in names} for y in years.index],
-                             index=pd.Index(years.index.astype(str), name="Start year"))
-        best = years.where(share >= MIN_DOUBLED).eq(years.where(share >= MIN_DOUBLED).min(axis=1), axis=0).to_numpy()
-        st.table(table.style.apply(lambda _: np.where(best, "background-color:#dcfce7; font-weight:600", ""), axis=None))
-        st.caption(f"Years to double. Green = fastest that year. * = not final: under {MIN_DOUBLED:.0%} of the start "
-                   "dates have doubled so far, so it is not compared.")
-    st.caption(f"Each date in a year is a separate start, and the figure is their average time to reach {MULTIPLE:g} times "
-               f"the start value. {OURS} is the \"{INDEX}\" line above: indices and gold bought by the signals. "
-               "It and gold use weekly values, the TRI indices use every trading day.")
+@st.cache_data(ttl=3600, show_spinner=False)
+def page_html(stamp: tuple) -> str:
+    res = calculate(stamp)
+    data = json.dumps(page_data(res["nav"], res["held"]), ensure_ascii=False, allow_nan=False, default=float)
+    return PAGE.replace("__DATA__", data.replace("</", "<\\/"))
+
+
+def about_text() -> list:
+    look = ("Decisions use only data that was available on each date, except fund size: today's figure is used to settle ties." if ONLY_KNOWN_DATA else
+            "The model uses some data from after each decision date, so an investor at the time could not have achieved "
+            "this result.")
+    cost = "Transaction costs, exit load and tax are" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Exit load and tax are"
+    return [
+        "These results are a back-test: today's method applied to past data. They are not the record of a real account.",
+        look,
+        f"{cost} not deducted, and would lower the result. Fund values are regular-plan NAVs, after fund expenses.",
+        "Only funds that exist today are included, which can flatter past results.",
+        "Nifty 500, Nifty 100, Midcap 100 and Smallcap 100 are total return indices (dividends included). Gold is the GOLDBEES price.",
+        "Mutual fund investments are subject to market risks. Past performance does not guarantee future returns.",
+        "This page is for information. It is not personal investment advice."]
 
 
 def admin_password() -> str:
@@ -329,147 +371,225 @@ def admin_gate():
             st.error("Wrong password.")
 
 
-def fund_name(name: str) -> str:
-    """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
-    if name == mfp.GOLD:
-        return "Gold ETF (GOLDBEES)"
-    name = name.split(" (")[0]
-    if name.isupper():
-        keep = {"SBI", "BNP", "OF", "HDFC", "UTI", "ITI", "DSP", "LIC", "MF", "TRUSTMF"}
-        name = " ".join(w if w in keep else w.capitalize() for w in name.split()).replace(" OF ", " of ")
-    return name
-
-
-def holdings_chart(held: pd.DataFrame):
-    h = held.assign(Asset=held["Index"].map(ASSET), Share=held["Weight %"] / 100)
-    h["Fund"] = h["Scheme"].map(fund_name)
-    h = h.groupby(["Asset", "Fund"], as_index=False)["Share"].sum()
-    base = alt.Chart(h).encode(
-        y=alt.Y("Fund:N", title=None, sort="-x", axis=alt.Axis(labelLimit=330)),
-        x=alt.X("Share:Q", axis=None, scale=alt.Scale(domain=[0, h["Share"].max() * 1.15])),
-        tooltip=["Fund:N", "Asset:N", alt.Tooltip("Share:Q", format=".1%")])
-    text = base.mark_text(align="left", dx=6, color="#8b95a5", fontSize=13).encode(text=alt.Text("Share:Q", format=".1%"))
-    st.altair_chart((base.mark_bar(color=COLOURS[FUND], cornerRadiusEnd=3, size=18) + text)
-                    .properties(height=max(300, 34 * len(h))), width="stretch")
-    mix = h.groupby("Asset")["Share"].sum()
-    st.caption(" · ".join(f"{ASSET[n]} {mix[ASSET[n]]:.0%}" for n in INDICES if ASSET[n] in mix))
-
-
 # ---------------------------------------------------------------- page
 
-def show(res: dict, scheme: str) -> None:
-    curves, held, stats = res["curves"], res["held"], res["ratios"]
-    main_lines = {n: curves[n] for n in (FUND, INDEX, BENCH)}   # the smaller charts stay readable with 3 lines
-    me, idx, ref = stats[FUND], stats[INDEX], stats[BENCH]
-    eq = curves[FUND]
-    st.markdown(f"### {inr(AMOUNT)} would have become {inr(me['Final value'])}")
-    st.caption(f"Back-tested result, {eq.index[0]:%d %b %Y} to {eq.index[-1]:%d %b %Y} ({me['Years']:.1f} years), "
-               f"weights {scheme}. The same money in the index only: {inr(idx['Final value'])}; "
-               f"in {BENCH}: {inr(ref['Final value'])}.")
-    if not ONLY_KNOWN_DATA:
-        st.caption("The model is fitted on the full period, so it uses some data from after each decision date. "
-                   "An investor at the time could not have achieved this exact result.")
-
-    k = st.columns(5)
-    k[0].metric("CAGR", f"{me['CAGR %']:.1f}%", f"{me['CAGR %'] - ref['CAGR %']:+.1f} pts vs Nifty 500", border=True)
-    k[1].metric("Total return", f"{me['Total return %']:.0f}%", f"Nifty 500: {ref['Total return %']:.0f}%",
-                delta_color="off", delta_arrow="off", border=True)
-    k[2].metric("Alpha (yearly)", f"{me['Alpha %']:+.1f}%", f"Beta {me['Beta']:.2f}",
-                delta_color="off", delta_arrow="off", border=True)
-    k[3].metric("Biggest fall", f"{me['Max drawdown %']:.1f}%", f"Nifty 500: {ref['Max drawdown %']:.1f}%",
-                delta_color="off", delta_arrow="off", border=True)
-    k[4].metric("Sharpe ratio", f"{me['Sharpe'] + 0:.2f}", f"Nifty 500: {ref['Sharpe']:.2f}",
-                delta_color="off", delta_arrow="off", border=True)
-
-    st.markdown(f"#### Growth of {inr(AMOUNT)}")
-    line_chart(curves, alt.Axis(tickCount=5, labelExpr="'₹' + format(datum.value / 100000, '~g') + ' lakh'"), inr, 380)
-
-    cols = [("CAGR", "CAGR %", "{:.1f}%"), ("Total return", "Total return %", "{:.1f}%"),
-            ("Volatility", "Volatility %", "{:.1f}%"), ("Biggest fall", "Max drawdown %", "{:.1f}%"),
-            ("Alpha", "Alpha %", "{:+.1f}%"), ("Beta", "Beta", "{:.2f}"), ("Sharpe", "Sharpe", "{:.2f}"),
-            ("Sortino", "Sortino", "{:.2f}"), ("Calmar", "Calmar", "{:.2f}"),
-            ("Information ratio", "Information ratio", "{:.2f}")]
-    st.table(pd.DataFrame([{"Final value": inr(m["Final value"])}
-                           | {name: f.format(m[key]) if pd.notna(m.get(key)) else "—" for name, key, f in cols}
-                           for m in stats.values()], index=list(stats)))
-    st.caption(f"{INDEX} uses the same weights and dates, but buys the Nifty 100, Midcap 100 and Smallcap 100 "
-               "indices (dividends included) and gold instead of funds. "
-               "The TRI lines put all the money in that one index on the first day and hold it.")
-
-    doubling_section(res["doubling"])
-
-    left, right = st.columns(2, gap="large")
-    with left:
-        st.markdown("#### Return in each year")
-        yearly_chart(yearly_returns(main_lines, AMOUNT) / 100)
-        st.caption("The first and last years may be part years.")
-    with right:
-        st.markdown("#### Fall from the previous high")
-        line_chart({n: drawdown(s, AMOUNT) / 100 for n, s in main_lines.items()},
-                   alt.Axis(tickCount=5, format=".0%"), "{:.1%}".format, 300)
-
-    st.markdown(f"#### Funds held on {eq.index[-1]:%d %b %Y}")
-    holdings_chart(held)
-
-    known = ("Signals and fund scores use only data available on each date; ties between equal scores are "
-             "settled by today's fund size." if ONLY_KNOWN_DATA else
-             "Signals and fund scores are fitted on the full period, including data from after each decision date, "
-             "which makes the result look better.")
-    cost = "Transaction costs" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Other costs"
-    st.divider()
-    st.caption(
-        f"**About these numbers.** This is a back-test on past data, not the record of a real account. {known} "
-        "Fund values are actual regular-plan NAVs, after fund expenses. "
-        f"{cost}, exit load and tax are not deducted, and would lower the result. "
-        "Only funds that exist today are included, which can flatter past results. "
-        f"{BENCH} includes dividends. Risk-free rate {RISK_FREE:.0%}. "
-        "Past performance does not guarantee future returns.")
+STYLE = """<style>
+[data-testid='stToolbar'],[data-testid='stDecoration'],[data-testid='stHeader'],footer{display:none}
+.stApp{background:#0f1f42;color:#eef3fd}
+.block-container{max-width:100%;padding:0 0 1.5rem}
+.block-container iframe{display:block;border:0}
+[data-testid='stElementContainer']:has(iframe),[data-testid='stElementContainer']:has(iframe) *{height:auto;max-height:none;flex:none}
+[data-testid='stElementContainer']:has(iframe),[data-testid='stElementContainer'] div:has(>iframe){height:auto!important;width:100%}
+.st-key-bottom{max-width:1360px;margin:0 auto;padding:0 24px}
+.stApp [data-testid='stSpinner'] *,.stApp [data-testid='stButton'] button,.stApp [data-testid='stDownloadButton'] button{color:#abbbdc}
+.stApp [data-testid='stButton'] button,.stApp [data-testid='stDownloadButton'] button{background:transparent;border-color:#31497d}
+.stApp [data-testid='stButton'] button:hover,.stApp [data-testid='stDownloadButton'] button:hover{color:#eef3fd;border-color:#8fa3cc}
+</style>"""
 
 
 def main() -> None:
-    st.html("<style>[data-testid='stToolbar'],[data-testid='stDecoration'],footer{display:none}"
-            ".block-container{max-width:1240px;padding-top:4.5rem}</style>")
-    title, button = st.columns([5, 1], vertical_alignment="center")
-    title.title("Mutual Fund Portfolio")
-    if button.button("Admin app", width="stretch"):
-        st.session_state["ask_admin"] = True
     if st.session_state.get("ask_admin"):
+        st.title("Team login")
         admin_gate()
-        st.stop()
+        if st.button("Back to the dashboard"):
+            del st.session_state["ask_admin"]
+            st.rerun()
+        return
+    st.html(STYLE)
     try:
-        with st.spinner("Loading the latest data..."):
-            prices, _ = inputs()
-            last = min(prices["Date"].iloc[-1].date(), mf_zone.last_ir_day())
+        with st.spinner("Loading the latest results..."):
+            html = page_html(mf_zone.data_stamp())
     except Exception:                                            # noqa: BLE001
-        logging.exception("client dashboard: data could not be loaded")
+        logging.exception("client dashboard: could not be calculated")
         st.error("The latest data could not be loaded. Please try again in a few minutes.")
-        return
+        html = None
+    if html:
+        if hasattr(st, "iframe"):
+            st.iframe(html, height=1100)                         # the page then sets its own exact height
+        else:                                                    # Streamlit before st.iframe
+            import streamlit.components.v1 as components
+            components.html(html, height=1100, scrolling=True)
+    with st.container(key="bottom"):
+        left, right = st.columns([4, 1])
+        if html:
+            with left:
+                excel_button()
+        if right.button("Team login", width="stretch"):
+            st.session_state["ask_admin"] = True
+            st.rerun()
 
-    with st.form("choose"):
-        c1, c2, c3, c4 = st.columns([1, 1, 1.2, 1], vertical_alignment="bottom")
-        start = c1.date_input("Start date", mfp.HISTORY_START, min_value=mfp.HISTORY_START, max_value=last,
-                              format="DD/MM/YYYY")
-        end = c2.date_input("End date", last, min_value=mfp.HISTORY_START, max_value=last, format="DD/MM/YYYY")
-        names = {name.split(" (")[0]: name for name in WEIGHT_SCHEMES}
-        scheme = c3.selectbox("Weights (%)", list(names))
-        if c4.form_submit_button("Show portfolio", type="primary", width="stretch"):
-            st.session_state["choice"] = (start, end, scheme)
 
-    if "choice" not in st.session_state:
-        st.info("Choose the dates and weights, then press **Show portfolio**.")
-        return
-    start, end, scheme = st.session_state["choice"]
-    if (end - start).days < MIN_DAYS:
-        st.warning("Please choose an end date at least 1 year after the start date.")
-        return
-    try:
-        with st.spinner("Calculating the portfolio..."):
-            res = calculate(start, end, WEIGHT_SCHEMES[names[scheme]], mf_zone.data_stamp())
-    except Exception:                                            # noqa: BLE001
-        logging.exception("client dashboard: %s to %s, %s", start, end, scheme)
-        st.error("The portfolio could not be calculated for these dates. Please try other dates.")
-        return
-    show(res, scheme)
+@st.fragment
+def excel_button() -> None:
+    if "excel" in st.session_state:
+        st.download_button("Download the Excel file", st.session_state["excel"], "portfolio_daily_by_quarter.xlsx")
+    elif st.button("Prepare Excel: every quarter's investment, day by day"):
+        with st.spinner("Preparing the file..."):
+            st.session_state["excel"] = quarterly_excel(calculate(mf_zone.data_stamp())["nav"][OURS], 100_000)
+        st.rerun(scope="fragment")
 
+
+# The whole page the client sees. __DATA__ is replaced by page_data().
+PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Anek+Latin:wdth,wght@75..125,400..700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0f1f42;--panel:#172b55;--raise:#203768;--line:#31497d;--ink:#eef3fd;--mute:#abbbdc;--ours:#f47230;--mkt:#8fa3cc;--up:#2fb59f;--down:#ee6480}
+*{box-sizing:border-box}html{color-scheme:dark}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.45 "Anek Latin","Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.app{display:grid;grid-template-columns:184px minmax(0,1fr);gap:28px;max-width:1360px;margin:0 auto;padding:24px 24px 12px}
+.brand{font-weight:600;font-stretch:88%;font-size:23px;line-height:1.1;margin:4px 0 26px}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{all:unset;cursor:pointer;padding:10px 12px;border-radius:6px;color:var(--mute);font-size:16px;white-space:nowrap;border-left:3px solid transparent}
+nav button:hover{color:var(--ink)}nav button[aria-selected=true]{background:var(--panel);color:var(--ink);border-left-color:var(--ours);font-weight:600}
+:focus-visible{outline:2px solid #9ec1ff!important;outline-offset:2px}
+.asof{color:var(--mute);font-size:14px;margin-top:26px}
+h1{font-size:clamp(30px,4.3vw,54px);line-height:1.04;font-weight:600;font-stretch:86%;letter-spacing:-.015em;margin:0;text-wrap:balance}
+h2{font-size:21px;font-weight:600;margin:0 0 4px;line-height:1.2}p{margin:0}.sub{color:var(--mute);max-width:86ch}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;flex-wrap:wrap;margin-bottom:14px}
+.top .sub{margin-top:8px}
+.seg{display:inline-flex;background:var(--panel);border-radius:8px;padding:3px}
+.seg button{all:unset;cursor:pointer;padding:6px 13px;border-radius:6px;color:var(--mute);font-size:15px}
+.seg button[aria-pressed=true]{background:var(--raise);color:var(--ink);font-weight:600}
+.panel{background:var(--panel);border-radius:10px;padding:20px 22px}
+.grid{display:grid;gap:16px;margin-top:16px}.g4{grid-template-columns:1.05fr 1.05fr .9fr 1.2fr}.g2{grid-template-columns:3fr 2fr}.g11{grid-template-columns:1fr 1fr}
+.big{font-size:40px;line-height:1.05;font-weight:600;font-stretch:86%;margin:8px 0 2px}.ours{color:#ff9257}
+.pair{display:grid;grid-template-columns:auto 1fr auto;gap:5px 10px;align-items:center;font-size:15px;margin-top:12px}
+.pair i{display:block;height:12px;border-radius:0 4px 4px 0}.pair span{color:var(--mute)}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:15px;color:var(--mute);margin:0 0 4px}.key b{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:7px;vertical-align:-1px}
+.chart{position:relative;width:100%}svg{display:block;width:100%;overflow:visible}svg text{font:400 13px "Anek Latin","Segoe UI",sans-serif;fill:var(--mute)}
+.tip{position:absolute;pointer-events:none;background:#081433;border:1px solid var(--line);border-radius:6px;padding:8px 11px;font-size:14px;white-space:nowrap;display:none;z-index:5;line-height:1.5}
+.tip b{font-weight:600}.dots{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}.dots i{width:27px;height:27px;border-radius:5px;font:600 12px/27px "Anek Latin",sans-serif;text-align:center;font-style:normal;color:#fff}
+.ctl{display:grid;grid-template-columns:auto 150px 170px;gap:14px 20px;align-items:end;margin-bottom:12px}
+label{font-size:15px;color:var(--mute);display:block}
+input[type=number],input[type=date]{display:block;width:100%;margin-top:4px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:9px 10px;font:inherit}
+input[type=range]{width:100%;accent-color:var(--ours);height:28px;margin:0}
+.ends{display:flex;justify-content:space-between;color:var(--mute);font-size:14px}
+.act{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:6px;padding:8px 14px;font-size:15px;margin-top:14px}.act:hover{background:var(--raise)}
+.bars{display:grid;grid-template-columns:auto 1fr;gap:9px 12px;align-items:center;font-size:15px;margin-top:12px}.bars div{display:flex;align-items:center;gap:9px}.bars i{height:18px;border-radius:0 4px 4px 0;flex:none}
+.storm{all:unset;cursor:pointer;display:grid;grid-template-columns:1fr;gap:3px;padding:12px 14px;border-radius:8px;width:100%;box-sizing:border-box}
+.storm:hover{background:var(--raise)}.storm[aria-pressed=true]{background:var(--raise);box-shadow:inset 3px 0 0 var(--ours)}
+.storm .pair{margin-top:3px}
+table{border-collapse:collapse;width:100%;font-size:15px}th{font-weight:400;color:var(--mute);text-align:right;padding:7px 9px;border-bottom:1px solid var(--line)}td{text-align:right;padding:7px 9px;border-bottom:1px solid #243c6d}th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}
+.scroll{overflow-x:auto}.heat td,.heat th{padding:0;border:0;text-align:center}.heat{border-collapse:separate;border-spacing:3px;min-width:720px;font-size:14px}.heat td{height:29px;border-radius:4px}.heat th{height:26px}.heat .y{font-weight:600}
+details{margin-top:14px}summary{cursor:pointer;color:var(--mute)}
+.about{color:var(--mute);font-size:14.5px;margin:22px 0 4px;padding-top:16px;border-top:1px solid var(--line)}.about p{max-width:100ch;margin-bottom:3px}.warn{background:#5b2033;padding:10px 14px;border-radius:6px;margin-bottom:14px}
+@media(max-width:1050px){.g4{grid-template-columns:1fr 1fr}.g2{grid-template-columns:1fr}}
+@media(max-width:760px){.app{display:block;padding:16px 14px}.brand{margin-bottom:12px}nav{flex-direction:row;overflow-x:auto;margin:0 -14px 18px;padding:0 14px 6px}nav button{border-left:0;border-bottom:3px solid transparent;border-radius:6px 6px 0 0}nav button[aria-selected=true]{border-bottom-color:var(--ours)}.asof{display:none}.g4,.g11{grid-template-columns:1fr}.panel{padding:16px 14px}.ctl{grid-template-columns:1fr 1fr}.ctl>:first-child{grid-column:1/-1}.seg button{padding:7px 10px}}
+</style></head><body><div class="app"><header><div class="brand">Mutual Fund Portfolio</div><nav role="tablist" aria-label="Sections"></nav><div class="asof" id="asof"></div></header><main><div id="warn"></div><section id="view" role="tabpanel"></section><div class="about" id="about"></div></main></div>
+<script>
+const D=__DATA__;
+const OURS="Our portfolio",MKT="Nifty 500",C={"Our portfolio":"#f47230","Nifty 500":"#8fa3cc","Nifty 100":"#3b82f6","Midcap 100":"#12a594","Smallcap 100":"#c061d8","Gold":"#b98d10"},LINES=Object.keys(C);
+const T=D.days,N=T.length,DAY=864e5,V=D.nav,$=s=>document.querySelector(s),view=$("#view");
+const dt=k=>new Date(k*DAY),fd=k=>dt(k).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}),iso=k=>dt(k).toISOString().slice(0,10),mon=k=>dt(k).toLocaleDateString("en-GB",{month:"short",year:"numeric",timeZone:"UTC"});
+const inr=x=>(x<0?"-":"")+"₹"+Math.abs(Math.round(x)).toLocaleString("en-IN"),pc=(x,s)=>(x==null||isNaN(x))?"–":((s&&x>0?"+":"")+(x*100).toFixed(1)+"%").replace("-","−");
+const short=v=>v>=1e7?"₹"+ +(v/1e7).toFixed(1)+" cr":v>=1e5?"₹"+ +(v/1e5).toFixed(1)+" lakh":"₹"+Math.round(v).toLocaleString("en-IN");
+const at=k=>{let a=0,b=N;while(a<b){const m=(a+b)>>1;T[m]<k?a=m+1:b=m}return a};
+const addM=(k,m)=>{const d=dt(k),y=d.getUTCFullYear(),n=d.getUTCMonth()+m,last=new Date(Date.UTC(y,n+1,0)).getUTCDate();return Date.UTC(y,n,Math.min(d.getUTCDate(),last))/DAY};
+const key=ns=>`<div class="key">${ns.map(n=>`<span><b style="background:${C[n]||"#cbd6ee"}"></b>${n}</span>`).join("")}</div>`;
+function ticks(lo,hi,n){const r=(hi-lo)/n||1,p=10**Math.floor(Math.log10(r)),s=[1,2,2.5,5,10].map(x=>x*p).find(x=>x>=r),o=[];for(let v=Math.ceil(lo/s-1e-9)*s;v<=hi+s*1e-6;v+=s)o.push(Math.abs(v)<1e-12?0:v);return o}
+let redraw=[];
+function lines(el,o){const draw=()=>{
+ const W=el.clientWidth,H=o.h||320;if(!W)return;const L=W<520?50:62,R=o.right||12,top=o.top||14,B=26,k=o.days,n=k.length;let lo=Infinity,hi=-Infinity;
+ for(const s of o.series)for(const v of s.v){if(v<lo)lo=v;if(v>hi)hi=v}if(o.zero)lo=Math.min(0,lo);const pad=(hi-lo)*.05;hi+=o.zeroTop?0:pad;if(!o.zero)lo-=pad;
+ const x=d=>L+(d-k[0])/(k[n-1]-k[0])*(W-L-R),y=v=>top+(hi-v)/(hi-lo)*(H-top-B);let g="";
+ for(const b of o.bands||[]){const a=Math.max(b[0],k[0]),z=Math.min(b[1],k[n-1]);if(z>a)g+=`<rect x="${x(a)}" y="${top}" width="${Math.max(2,x(z)-x(a))}" height="${H-top-B}" fill="#0b1836" opacity=".6"/>`}
+ for(const t of ticks(lo,hi,W<520?4:5))g+=`<line x1="${L}" x2="${W-R}" y1="${y(t)}" y2="${y(t)}" stroke="#2a4274"/><text x="${L-9}" y="${y(t)+4}" text-anchor="end">${o.fmtAxis(t)}</text>`;
+ const span=(k[n-1]-k[0])/365,Y0=dt(k[0]).getUTCFullYear(),cells=Math.max(2,Math.floor((W-L)/62));
+ if(span>2.5){const st=Math.ceil(span/cells);for(let q=Y0+1;q<=Y0+span+1;q+=st){const d=Date.UTC(q,0,1)/DAY;if(d<k[n-1])g+=`<text x="${x(d)}" y="${H-6}" text-anchor="middle">${q}</text>`}}
+ else{const st=Math.max(1,Math.ceil(span*12/Math.min(cells,8)));for(let q=1;q<span*12+1;q+=st){const e=dt(k[0]),d=Date.UTC(e.getUTCFullYear(),e.getUTCMonth()+q,1)/DAY;if(d<k[n-1]&&x(d)<W-24)g+=`<text x="${x(d)}" y="${H-6}" text-anchor="middle">${dt(d).toLocaleDateString("en-GB",{month:"short",year:"2-digit",timeZone:"UTC"})}</text>`}}
+ const step=Math.max(1,Math.floor(n/(W*.9)));
+ for(const s of [...o.series].reverse()){let p="";for(let a=0;a<n;a+=step){let m=a;if(o.low)for(let b=a;b<Math.min(n,a+step);b++)if(s.v[b]<s.v[m])m=b;p+=(p?"L":"M")+x(k[m]).toFixed(1)+" "+y(s.v[m]).toFixed(1)}p+="L"+x(k[n-1]).toFixed(1)+" "+y(s.v[n-1]).toFixed(1);
+  if(s.area)g+=`<path d="${p}L${x(k[n-1])} ${y(Math.max(lo,Math.min(hi,0)))}L${x(k[0])} ${y(Math.max(lo,Math.min(hi,0)))}Z" fill="${s.c}" opacity=".2"/>`;g+=`<path d="${p}" fill="none" stroke="${s.c}" stroke-width="${s.w||2}" stroke-linejoin="round" ${s.dash?'stroke-dasharray="5 5"':""}/>`}
+ for(const m of o.flags||[]){const X=x(m.d),Yy=y(m.v),up=Math.max(top+10,Yy-44);g+=`<line x1="${X}" x2="${X}" y1="${up+6}" y2="${Yy-6}" stroke="#eef3fd" opacity=".6"/><circle cx="${X}" cy="${Yy}" r="5" fill="${C[OURS]}" stroke="#172b55" stroke-width="2"/><text x="${X-(m.left?4:0)}" y="${up}" text-anchor="${m.left?"end":"middle"}" style="fill:#eef3fd;font-weight:600;font-size:14px">${m.t}</text>`}
+ el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${o.label||"Line chart"}">${g}<line class="cur" y1="${top}" y2="${H-B}" stroke="#eef3fd" opacity=".5" style="display:none"/></svg><div class="tip"></div>`;
+ const cur=el.querySelector(".cur"),tip=el.querySelector(".tip"),sv=el.querySelector("svg");
+ sv.onpointermove=e=>{const px=e.clientX-sv.getBoundingClientRect().left,d=k[0]+(px-L)/(W-L-R)*(k[n-1]-k[0]);let a=0,b=n-1;while(a<b){const m=(a+b)>>1;k[m]<d?a=m+1:b=m}const X=x(k[a]);cur.style.display="";cur.setAttribute("x1",X);cur.setAttribute("x2",X);tip.style.display="block";
+  tip.innerHTML=`<b>${fd(k[a])}</b><br>`+o.series.map(s=>`<span style="color:${s.c}">■</span> ${s.n}: <b>${o.fmt(s.v[a])}</b>`).join("<br>");const w=tip.offsetWidth;tip.style.left=Math.max(0,X+14+w>W?X-w-14:X+14)+"px";tip.style.top=top+"px"};
+ sv.onpointerleave=()=>{cur.style.display="none";tip.style.display="none"}};
+ draw();redraw.push(draw)}
+function groups(el,o){const draw=()=>{const W=el.clientWidth,H=o.h||280;if(!W)return;const L=44,B=24,top=10,all=o.rows.flatMap(r=>r.v.filter(v=>v!=null)),hi=Math.max(0,...all)*1.06,lo=Math.min(0,...all)*1.1,y=v=>top+(hi-v)/(hi-lo)*(H-top-B),cw=(W-L)/o.rows.length,bw=Math.min(22,(cw*.78-2*(o.names.length-1))/o.names.length);let g="";
+ for(const t of ticks(lo,hi,5))g+=`<line x1="${L}" x2="${W}" y1="${y(t)}" y2="${y(t)}" stroke="#2a4274"/><text x="${L-8}" y="${y(t)+4}" text-anchor="end">${o.axis(t)}</text>`;
+ o.rows.forEach((r,i)=>{const X=L+cw*i+(cw-bw*o.names.length-2*(o.names.length-1))/2;r.v.forEach((v,j)=>{if(v==null)return;const a=y(Math.max(0,v)),b=y(Math.min(0,v));g+=`<rect x="${X+j*(bw+2)}" y="${a}" width="${Math.max(1.5,bw)}" height="${Math.max(1,b-a)}" rx="2" fill="${C[o.names[j]]}" opacity="${r.soft&&r.soft[j]?.38:1}"/>`});g+=`<text x="${L+cw*(i+.5)}" y="${H-5}" text-anchor="middle">${cw<34?"’"+String(r.x).slice(2):r.x}</text><rect data-i="${i}" x="${L+cw*i}" y="0" width="${cw}" height="${H}" fill="transparent"/>`});
+ el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${o.label}">${g}</svg><div class="tip"></div>`;const tip=el.querySelector(".tip");
+ el.querySelectorAll("[data-i]").forEach(q=>{q.onpointerenter=()=>{const r=o.rows[q.dataset.i];tip.style.display="block";tip.innerHTML=`<b>${r.x}</b><br>`+o.names.map((n,j)=>`<span style="color:${C[n]}">■</span> ${n}: <b>${r.v[j]==null?"not yet":o.fmt(r.v[j])}${r.soft&&r.soft[j]&&r.v[j]!=null?" (too early)":""}</b>`).join("<br>");const X=+q.getAttribute("x")+cw;tip.style.left=Math.max(0,X+tip.offsetWidth>W?X-cw-tip.offsetWidth:X)+"px";tip.style.top="0"};q.onpointerleave=()=>tip.style.display="none"})};draw();redraw.push(draw)}
+const pair=(a,b,f)=>{const m=Math.max(Math.abs(a),Math.abs(b));return `<div class="pair"><span>Portfolio</span><i style="width:${Math.abs(a)/m*100}%;background:${C[OURS]}"></i><b>${f(a)}</b><span>Nifty 500</span><i style="width:${Math.abs(b)/m*100}%;background:${C[MKT]}"></i><b>${f(b)}</b></div>`};
+const TYPEC={"Large Cap":"#3b82f6","Mid Cap":"#12a594","Small Cap":"#c061d8","Gold":"#b98d10"};
+function donut(items,size){let a=-Math.PI/2,g="";const r=size/2,q=r*.62;for(const [n,v] of items){const e=a+v*2*Math.PI-.0001,big=v>.5?1:0,p=(R,t)=>`${r+R*Math.cos(t)} ${r+R*Math.sin(t)}`;g+=`<path d="M${p(r-2,a)}A${r-2} ${r-2} 0 ${big} 1 ${p(r-2,e)}L${p(q,e)}A${q} ${q} 0 ${big} 0 ${p(q,a)}Z" fill="${TYPEC[n]}" stroke="#172b55" stroke-width="2"/>`;a=e}return `<svg viewBox="0 0 ${size} ${size}" style="width:${size}px;flex:none" role="img" aria-label="Split by fund type">${g}</svg>`}
+const mix=()=>{const m={};D.held.forEach(h=>m[h[0]]=(m[h[0]]||0)+h[2]);return Object.entries(m).sort((a,b)=>b[1]-a[1])};
+
+let range=null;
+function overview(){
+ const last=T[N-1],i0=range?Math.max(0,at(addM(last,-range)+1)-1):0,k=T.slice(i0),s=n=>{const b=V[n][i0];return V[n].slice(i0).map(v=>v/b*1e5)},a=s(OURS),b=s(MKT),end=a[a.length-1],flags=[];
+ for(const m of [2,5,10,20]){const j=a.findIndex(v=>v>=m*1e5);if(j>0)flags.push({d:k[j],v:a[j],t:`${m} times, ${mon(k[j])}`,left:(k[j]-k[0])/(last-k[0])>.18})}
+ const y=D.years,won=y.filter(r=>r[1]>r[2]).length;
+ view.innerHTML=`<div class="top"><div><h1>₹1,00,000 became ${inr(end)}</h1><p class="sub">Back-tested. Invested on ${fd(k[0])}, valued on ${fd(last)}. The same money in Nifty 500: ${inr(b[b.length-1])}.</p></div><div class="seg" role="group" aria-label="Period">${[["1Y",12],["3Y",36],["5Y",60],["10Y",120],["All",""]].map(([t,m])=>`<button data-m="${m}" aria-pressed="${(range||"")==m}">${t}</button>`).join("")}</div></div>
+ <div class="panel">${key([OURS,MKT])}<div class="chart" id="hero"></div><p class="sub" style="font-size:14px;margin-top:6px">Darker bands are the ${D.storms.length} biggest market falls, from high to low. Open Market storms to see each one.</p></div>
+ <div class="grid g4"><div class="panel"><h2>Return per year</h2><p class="sub">Since January 2010</p>${pair(D.cagr[0],D.cagr[1],x=>pc(x))}</div>
+ <div class="panel"><h2>In months the market fell</h2><p class="sub">Average fall in those ${D.capture.n} months</p>${pair(D.capture.down[0],D.capture.down[1],x=>pc(x))}</div>
+ <div class="panel"><h2>Ahead in ${won} of ${y.length} years</h2><p class="sub">Orange = beat Nifty 500</p><div class="dots">${y.map(r=>`<i title="${r[0]}: ${pc(r[1],1)} against ${pc(r[2],1)}" style="background:${r[1]>r[2]?"#c4501a":"#3a5388"}">${String(r[0]).slice(2)}</i>`).join("")}</div></div>
+ <div class="panel"><h2>Where the money is now</h2><div style="display:flex;gap:18px;align-items:center;margin-top:12px">${donut(mix(),112)}<div style="font-size:15px;line-height:1.75">${mix().map(([n,v])=>`<div><b style="display:inline-block;width:11px;height:11px;border-radius:3px;background:${TYPEC[n]};margin-right:7px"></b>${n} <b>${Math.round(v*100)}%</b></div>`).join("")}</div></div></div></div>`;
+ lines($("#hero"),{days:k,series:[{n:OURS,v:a,c:C[OURS],w:3,area:1},{n:MKT,v:b,c:C[MKT]}],h:innerWidth<760?260:370,top:26,zero:!range||range>36,flags:innerWidth<760?[]:flags,bands:D.storms.map(q=>[q.high,q.low]),fmt:inr,fmtAxis:short,label:"Growth of one lakh rupees"});
+ view.querySelectorAll("[data-m]").forEach(q=>q.onclick=()=>{range=+q.dataset.m||null;show(0)})}
+
+const st={how:"one",amt:{one:100000,sip:10000},start:Math.max(T[0],Date.UTC(2018,0,1)/DAY)};
+function xirr(f){const t=f.map(q=>(q[0]-f[0][0])/365),v=r=>f.reduce((s,q,i)=>s+q[1]/(1+r)**t[i],0);let a=-.99,b=10;if(v(a)*v(b)>0)return null;for(let i=0;i<90;i++){const m=(a+b)/2;v(a)*v(m)>0?a=m:b=m}return(a+b)/2}
+function invest(){const i0=at(st.start),A=st.amt[st.how],pay=[];if(st.how=="sip")for(let m=0;;m++){const d=addM(st.start,m);if(d>T[N-1])break;pay.push(at(d))}else pay.push(i0);
+ const k=T.slice(i0),paid=[],vals={};LINES.forEach(n=>{let u=0,p=0,o=[];for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i){u+=A/V[n][i];p++}o.push(u*V[n][i])}vals[n]=o});let p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i)p++;paid.push(p*A)}
+ const e=k.length-1,rate=n=>k[e]-k[0]<365?null:xirr([...pay.map(j=>[T[j],-A]),[k[e],vals[n][e]]]);return{k,paid,vals,pay,rate,A,e}}
+function machine(){const months=[];for(let m=0;;m++){const d=dt(T[0]),q=Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+m,1)/DAY;if(q>T[N-1]-30)break;months.push(Math.max(q,T[0]))}
+ view.innerHTML=`<div class="top"><div><h1 id="tmh"></h1><p class="sub" id="tms"></p></div></div><div class="panel"><div class="ctl"><div class="seg" role="group" aria-label="How you invest"><button data-h="one">One time</button><button data-h="sip">Every month (SIP)</button></div><label><span id="al"></span><input type="number" id="amt" min="500" max="1000000000" step="500"></label><label>Start date<input type="date" id="sd" min="${iso(T[0])}" max="${iso(T[N-2])}"></label></div>
+ <label for="sl">Drag to go back in time</label><input type="range" id="sl" min="0" max="${months.length-1}"><div class="ends"><span>${mon(months[0])}</span><span>${mon(months[months.length-1])}</span></div></div>
+ <div class="grid g2"><div class="panel">${key([OURS,MKT,"Money put in"])}<div class="chart" id="tmc"></div><p class="sub" id="low" style="font-size:15px"></p><button class="act" id="csv">Download daily values (CSV)</button></div><div class="panel"><h2>Same money, other choices</h2><p class="sub">Value on ${fd(T[N-1])}</p><div class="bars" id="cmp"></div></div></div>`;
+ const upd=src=>{redraw=[];const r=invest(),end=r.vals[OURS][r.e],put=r.paid[r.e],rt=r.rate(OURS);
+  view.querySelectorAll("[data-h]").forEach(q=>q.setAttribute("aria-pressed",q.dataset.h==st.how));$("#al").textContent=st.how=="sip"?"Every month (₹)":"Amount (₹)";if(src!="amt")$("#amt").value=r.A;if(src!="sd")$("#sd").value=iso(st.start);if(src!="sl"){let j=0;while(j<months.length-1&&months[j+1]<=st.start)j++;$("#sl").value=j}
+  $("#sl").setAttribute("aria-valuetext",fd(st.start));$("#tmh").textContent=`${inr(put)} would be ${inr(end)} today`.replace("today","now");
+  let more="";if(st.how=="one"){const j=r.vals[OURS].findIndex(v=>v>=2*r.A);more=j>0?` It doubled on ${fd(r.k[j])}, after ${((r.k[j]-r.k[0])/365).toFixed(1)} years.`:" It has not doubled yet."}
+  $("#tms").textContent=`Back-tested. ${st.how=="sip"?`${r.pay.length} payments of ${inr(r.A)} from`:"Invested on"} ${fd(r.k[0])}. ${rt==null?`Change so far: ${pc(end/put-1,1)}.`:`That is ${pc(rt)} per year.`}${more}`;
+  let lo=0,li=0;r.vals[OURS].forEach((v,i)=>{const q=v/r.paid[i]-1;if(q<lo){lo=q;li=i}});$("#low").textContent=lo<0?`At its lowest, on ${fd(r.k[li])}, it was ${pc(-lo)} below the money put in.`:"It was never below the money put in.";
+  lines($("#tmc"),{days:r.k,series:[{n:OURS,v:r.vals[OURS],c:C[OURS],w:3,area:1},{n:MKT,v:r.vals[MKT],c:C[MKT]},{n:"Money put in",v:r.paid,c:"#cbd6ee",w:1.5,dash:1}],h:300,zero:1,fmt:inr,fmtAxis:short,label:"Value of your investment"});
+  const o=LINES.map(n=>[n,r.vals[n][r.e]]).sort((a,b)=>b[1]-a[1]),mx=o[0][1];$("#cmp").innerHTML=o.map(([n,v])=>`<span>${n}</span><div><i style="width:${v/mx*52}%;background:${C[n]}"></i><b>${inr(v)}</b></div>`).join("");
+  $("#csv").onclick=()=>{const t="Date,Money put in,"+LINES.join(",")+"\n"+r.k.map((d,i)=>[iso(d),r.paid[i],...LINES.map(n=>r.vals[n][i].toFixed(2))].join(",")).join("\n")+"\n\n"+D.about.map(x=>`"${x.replace(/"/g,'""')}"`).join("\n"),u=document.createElement("a");u.href=URL.createObjectURL(new Blob(["\ufeff"+t],{type:"text/csv"}));u.download="investment_daily_values.csv";u.click()};fit()};
+ view.querySelectorAll("[data-h]").forEach(q=>q.onclick=()=>{st.how=q.dataset.h;upd()});$("#amt").oninput=e=>{const v=+e.target.value;if(v>=500&&v<=1e9){st.amt[st.how]=v;upd("amt")}};$("#amt").onblur=()=>upd();$("#sd").onchange=e=>{const k=Date.parse(e.target.value)/DAY;if(k>=T[0]&&k<=T[N-2]){st.start=k;upd("sd")}else upd()};$("#sl").oninput=e=>{st.start=months[e.target.value];upd("sl")};upd()}
+
+let pick=0;
+function storms(){const S=D.storms,better=S.filter(s=>s.ours>s.mkt).length;
+ view.innerHTML=`<div class="top"><div><h1>It fell less in ${better} of ${S.length} big market falls</h1><p class="sub">The deepest falls of Nifty 500 since 2010, and what the portfolio did over the same days (back-tested). Choose one to look closer.</p></div></div>
+ <div class="grid g2" style="grid-template-columns:${innerWidth>1050?"2fr 3fr":"1fr"}"><div class="panel" style="padding:10px">${S.map((s,i)=>`<button class="storm" data-i="${i}" aria-pressed="${i==pick}"><b>${s.name||mon(s.high)+" to "+mon(s.low)}</b>${pair(s.ours,s.mkt,x=>pc(x,1))}</button>`).join("")}</div>
+ <div class="panel"><h2 id="sh"></h2><p class="sub" id="sp" style="margin-bottom:12px"></p>${key([OURS,MKT])}<div class="chart" id="sc"></div></div></div>
+ <div class="panel" style="margin-top:16px"><h2>The portfolio's own biggest fall was ${pc(-D.worst[0])}</h2><p class="sub" style="margin-bottom:10px">Nifty 500's was ${pc(-D.worst[1])}. The chart shows how far each was below its previous high.</p>${key([OURS,MKT])}<div class="chart" id="dd"></div></div>`;
+ const go=()=>{redraw=[];const s=S[pick],a=Math.max(0,at(s.high)-15),z=Math.min(N-1,at(s.back||T[N-1])+15),b=at(s.high),k=T.slice(a,z+1),f=n=>V[n].slice(a,z+1).map(v=>v/V[n][b]*1e5);
+  view.querySelectorAll(".storm").forEach((q,i)=>q.setAttribute("aria-pressed",i==pick));$("#sh").textContent=s.name||`${mon(s.high)} to ${mon(s.low)}`;
+  $("#sp").textContent=`₹1,00,000 at the market high on ${fd(s.high)} was ${inr(1e5*(1+s.ours))} in the portfolio and ${inr(1e5*(1+s.mkt))} in Nifty 500 at the market low on ${fd(s.low)}. ${s.back?`Nifty 500 was back at its high on ${fd(s.back)}.`:"Nifty 500 has not reached that high again yet."}`;
+  lines($("#sc"),{days:k,series:[{n:OURS,v:f(OURS),c:C[OURS],w:3},{n:MKT,v:f(MKT),c:C[MKT]}],bands:[[s.high,s.low]],h:340,fmt:inr,fmtAxis:short,label:"Value during this fall"});
+  const dd=n=>{let m=0;return V[n].map(v=>{m=Math.max(m,v);return v/m-1})};lines($("#dd"),{days:T,series:[{n:OURS,v:dd(OURS),c:C[OURS],w:2,area:1},{n:MKT,v:dd(MKT),c:C[MKT],w:1.5}],h:230,low:1,zeroTop:1,fmt:x=>pc(x),fmtAxis:x=>Math.round(x*100)+"%",label:"Fall from previous high"});fit()};
+ view.querySelectorAll(".storm").forEach(q=>q.onclick=()=>{pick=+q.dataset.i;go()});go()}
+
+function returns(){const M=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],yr=Object.fromEntries(D.years.map(r=>[r[0],r])),col=v=>{const t=Math.min(1,Math.abs(v)/.1)**.8,a=[32,55,104],b=v<0?[184,50,82]:[15,128,112];return`rgb(${a.map((q,i)=>Math.round(q+(b[i]-q)*t))})`},ys=[...new Set(D.months.map(r=>r[0]))].reverse(),mm={};D.months.forEach(r=>mm[r[0]+"-"+r[1]]=r[2]);const pos=D.months.filter(r=>r[2]>0).length;
+ view.innerHTML=`<div class="top"><div><h1>${pos} of ${D.months.length} months ended higher</h1><p class="sub">Back-tested returns up to ${fd(T[N-1])}. Costs and tax are not deducted.</p></div></div>
+ <div class="panel"><h2>Every month of the portfolio</h2><div class="scroll" style="margin-top:8px"><table class="heat"><tr><th></th>${M.map(m=>`<th>${m}</th>`).join("")}<th>Year</th></tr>${ys.map(y=>`<tr><th>${y}</th>${M.map((_,i)=>{const v=mm[y+"-"+(i+1)];return v==null?"<td></td>":`<td style="background:${col(v)}">${(v*100).toFixed(1).replace("-","−")}</td>`}).join("")}<td class="y">${pc(yr[y][1],1)}</td></tr>`).join("")}</table></div><p class="sub" style="font-size:14px">All figures in %. Green = gain, red = loss.</p></div>
+ <div class="panel" style="margin-top:16px"><h2>Year by year against Nifty 500</h2>${key([OURS,MKT])}<div class="chart" id="yc"></div></div>
+ <div class="grid g11"><div class="panel"><h2>Returns to date</h2><p class="sub">Longer than 1 year = per year</p><table><tr><th>Period</th><th>Portfolio</th><th>Nifty 500</th></tr>${D.trailing.map(r=>`<tr><td>${r[0]}</td><td><b>${pc(r[1],1)}</b></td><td>${pc(r[2],1)}</td></tr>`).join("")}</table></div>
+ <div class="panel"><h2>Does holding longer help?</h2><p class="sub">Return per year, for every possible start day</p><table><tr><th>Held for</th><th>Worst</th><th>Average</th><th>Best</th><th>Made money</th></tr>${D.rolling.map(r=>`<tr><td>${r[0]} year${r[0]>1?"s":""}</td><td>${pc(r[1],1)}</td><td><b>${pc(r[2],1)}</b></td><td>${pc(r[3],1)}</td><td>${Math.floor(r[4]*100)}%</td></tr>`).join("")}</table></div></div>`;
+ groups($("#yc"),{rows:D.years.map(r=>({x:r[0],v:[r[1],r[2]]})),names:[OURS,MKT],axis:t=>Math.round(t*100)+"%",fmt:x=>pc(x,1),label:"Return in each year"})}
+
+function doubling(){const d=D.doubling,A=d.avg,srt=A?Object.entries(A).sort((a,b)=>a[1]-b[1]):[],mx=A?srt[srt.length-1][1]:1;
+ view.innerHTML=`<div class="top"><div><h1>${A?`Money doubled in ${A[OURS].toFixed(1)} years on average`:"Years to double the money"}</h1><p class="sub">Back-tested. Every trading day is treated as a separate start${A?`, for money invested from ${d.from} to ${d.to}`:""}.</p></div></div>
+ ${A?`<div class="panel"><h2>The race to double</h2><p class="sub">Shorter bar = faster</p><div class="bars">${srt.map(([n,v])=>`<span>${n}</span><div><i style="width:${v/mx*80}%;background:${C[n]}"></i><b>${v.toFixed(1)} years</b></div>`).join("")}</div></div>`:""}
+ <div class="panel" style="margin-top:16px"><h2>Every starting year</h2><p class="sub" style="margin-bottom:8px">Years needed to double</p>${key(d.names)}<div class="chart" id="dc"></div><p class="sub" style="font-size:14.5px;margin-top:8px">Faded bar = too early to judge: only some start days of that year have doubled, so the final number will probably be higher. No bar = nothing has doubled yet.</p>
+ <details><summary>See the numbers</summary><div class="scroll"><table><tr><th>Start year</th>${d.names.map(n=>`<th>${n}</th>`).join("")}</tr>${d.rows.map(r=>`<tr><td>${r.x}</td>${r.v.map((v,i)=>`<td>${v==null?"Not yet":v.toFixed(1)+(r.soft[i]?"*":"")}</td>`).join("")}</tr>`).join("")}</table></div><p class="sub">* Too early to judge.</p></details></div>`;
+ groups($("#dc"),{rows:d.rows.filter(r=>r.v.some(v=>v!=null)),names:d.names,axis:t=>t,fmt:x=>x.toFixed(1)+" years",h:320,label:"Years to double by starting year"});view.querySelector("details").ontoggle=fit}
+
+function funds(){const h=[...D.held].sort((a,b)=>b[2]-a[2]),mx=h[0][2];
+ view.innerHTML=`<div class="top"><div><h1>${h.length} holdings on ${fd(T[N-1])}</h1><p class="sub">What the model portfolio holds now, and how much of it is in each fund.</p></div></div>
+ <div class="grid g2" style="grid-template-columns:${innerWidth>1050?"2fr 3fr":"1fr"}"><div class="panel"><h2>By type</h2><div style="display:flex;flex-wrap:wrap;gap:24px;align-items:center;margin-top:16px">${donut(mix(),190)}<div style="line-height:2">${mix().map(([n,v])=>`<div><b style="display:inline-block;width:12px;height:12px;border-radius:3px;background:${TYPEC[n]};margin-right:8px"></b>${n} <b>${pc(v)}</b></div>`).join("")}</div></div></div>
+ <div class="panel"><h2>By fund</h2>${h.map(q=>`<div style="margin-top:15px"><div style="display:flex;justify-content:space-between;gap:12px"><span>${q[1]}</span><b>${pc(q[2])}</b></div><div style="height:12px;margin-top:4px;border-radius:0 4px 4px 0;width:${q[2]/mx*100}%;background:${TYPEC[q[0]]}"></div></div>`).join("")}</div></div>`}
+
+const TABS=[["Overview",overview],["Time machine",machine],["Market storms",storms],["Returns",returns],["Doubling",doubling],["Funds held",funds]];let now=0;
+function fit(){try{const f=window.frameElement;if(f)f.style.height=Math.ceil($(".app").getBoundingClientRect().height)+8+"px"}catch(e){}}
+function show(i){now=i;redraw=[];document.querySelectorAll("nav button").forEach((b,j)=>{b.setAttribute("aria-selected",i==j);b.tabIndex=i==j?0:-1});TABS[i][1]();fit()}
+$("nav").innerHTML=TABS.map(t=>`<button role="tab">${t[0]}</button>`).join("");const btn=[...document.querySelectorAll("nav button")];btn.forEach((b,i)=>{b.onclick=()=>show(i);b.onkeydown=e=>{const k={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key];if(e.key=="Enter"||e.key==" "){e.preventDefault();show(i)}if(k){e.preventDefault();const j=(i+k+btn.length)%btn.length;show(j);btn[j].focus()}}});
+$("#asof").textContent=`Prices up to ${fd(T[N-1])}`;$("#about").innerHTML=D.about.map(x=>`<p>${x}</p>`).join("");if(D.warning)$("#warn").innerHTML=`<div class="warn">${D.warning}</div>`;
+let W0=0;new ResizeObserver(()=>{const w=$("main").clientWidth;if(w!=W0){W0=w;redraw.forEach(f=>f())}fit()}).observe($(".app"));show(0);if(document.fonts)document.fonts.ready.then(fit);
+</script></body></html>'''
 
 main()

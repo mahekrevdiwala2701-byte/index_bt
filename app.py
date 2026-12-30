@@ -5,7 +5,8 @@ Run with:  streamlit run app.py   (or double-click run_dashboard.bat)
 The page gets results only: values, returns and the funds held now. No signals, weights, scores, trades or
 reasons are sent to the browser. The internal tabs are in admin_app.py, behind the "Team login" button at the
 bottom. If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
-the internal tabs open only on this computer (localhost), never online. All portfolio rules come from the
+the internal tabs open only on this computer (localhost), never online. The "App 1" button opens app1.py after
+the same check, because app1.py also shows the trades and their reasons. All portfolio rules come from the
 existing backend (mf_portfolio.py, mf_zone.py, dashboard.py), and the results from portfolio_data.py, which
 app1.py uses too: both pages show the same numbers.
 """
@@ -25,6 +26,9 @@ import streamlit as st
 
 if st.session_state.get("open_admin"):              # set only by admin_gate() below
     runpy.run_path(str(Path(__file__).with_name("admin_app.py")))
+    st.stop()
+if st.session_state.get("open_app1"):               # set only by admin_gate() below
+    runpy.run_path(str(Path(__file__).with_name("app1.py")))
     st.stop()
 
 st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout="wide",
@@ -314,23 +318,27 @@ def admin_password() -> str:
         return ""
 
 
-def admin_gate():
-    """Open the internal tabs, after the password if one is set."""
+def admin_gate(target: str = "open_admin"):
+    """Open the internal tabs (or app1.py), after the password if one is set."""
+    def enter():
+        for k in ("ask_admin", "ask_app1"):
+            st.session_state.pop(k, None)
+        st.session_state[target] = True
+        st.rerun()
+
     password = admin_password()
     if not password:
         # The browser reports this address, so it only decides while no password is set.
         if urlsplit(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1"):
-            st.session_state["open_admin"] = True
-            st.rerun()
+            enter()
         st.warning('The admin password is not set yet. In Streamlit, open Manage app > Settings > Secrets and add: '
                    'admin_password = "your password"')
         return
     with st.form("admin_login"):
         typed = st.text_input("Admin password", type="password")
-        if st.form_submit_button("Open admin app", type="primary"):
+        if st.form_submit_button("Open", type="primary"):
             if hmac.compare_digest(typed.encode(), password.encode()):
-                st.session_state["open_admin"] = True
-                st.rerun()
+                enter()
             time.sleep(1)                                       # slows down guessing
             st.error("Wrong password.")
 
@@ -352,11 +360,12 @@ STYLE = """<style>
 
 
 def main() -> None:
-    if st.session_state.get("ask_admin"):
+    if st.session_state.get("ask_admin") or st.session_state.get("ask_app1"):
         st.title("Team login")
-        admin_gate()
+        admin_gate("open_app1" if st.session_state.get("ask_app1") else "open_admin")
         if st.button("Back to the dashboard"):
-            del st.session_state["ask_admin"]
+            st.session_state.pop("ask_admin", None)
+            st.session_state.pop("ask_app1", None)
             st.rerun()
         return
     st.html(STYLE)
@@ -374,10 +383,14 @@ def main() -> None:
             import streamlit.components.v1 as components
             components.html(html, height=1100, scrolling=True)
     with st.container(key="bottom"):
-        left, right = st.columns([4, 1])
+        left, middle, right = st.columns([4, 1, 1])
         if html:
             with left:
                 excel_button()
+        # not shown when app1.py itself opened this page: that has its own "Back to app1" button
+        if not st.session_state.get("open_client") and middle.button("App 1", width="stretch"):
+            st.session_state["ask_app1"] = True
+            st.rerun()
         if right.button("Team login", width="stretch"):
             st.session_state["ask_admin"] = True
             st.rerun()

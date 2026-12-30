@@ -3,7 +3,7 @@
 Run with:  streamlit run app.py   (or double-click run_dashboard.bat)
 
 The internal tabs are in admin_app.py. The "Admin app" button opens them in the same window.
-The "Client app" button opens app.py in the same window.
+The "Client app" button opens app.py in the same window, or goes back to it if app.py opened this page.
 If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
 the internal tabs open only on this computer (localhost), never online. All portfolio rules
 come from the existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); the results from portfolio_data.py.
@@ -339,7 +339,8 @@ def main() -> None:
     title, client, button = st.columns([4, 1, 1], vertical_alignment="center")
     title.title("Mutual Fund Portfolio")
     if client.button("Client app", width="stretch"):
-        st.session_state["open_client"] = True
+        if not st.session_state.pop("open_app1", None):          # app.py opened this page: just go back to it
+            st.session_state["open_client"] = True
         st.session_state.pop("ask_admin", None)
         st.rerun()
     if button.button("Admin app", width="stretch"):

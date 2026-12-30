@@ -109,7 +109,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     for (index, scheme), g in t.groupby(["Index", "Scheme"], sort=False):
         s = (gold if index == "Gold" else tri[index] if scheme == mfp.INDEX_FUND[index]
              else px.navs[mfp.CATEGORY[index]][scheme].dropna())
-        units, paid, first_buy, state = 0.0, 0.0, None, {}
+        units, paid, part, first_buy, state = 0.0, 0.0, 0, None, {}
         for r in g.sort_values("_bar", kind="stable").itertuples(index=False):
             change, price = r[g.columns.get_loc("Units")], r[g.columns.get_loc("Price / NAV")]
             if change > 0:
@@ -118,8 +118,10 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
             else:
                 paid *= max(0.0, 1 + change / units)
                 units = units + change if units + change > 1e-7 else 0.0
-            state[r[0]] = (units, paid / units if units else np.nan, first_buy)
-        d = pd.DataFrame.from_dict(state, orient="index", columns=["Units", "Average buy price", "Held since"])
+            size = r[g.columns.get_loc("Part %")]
+            part += size if change > 0 else -size
+            state[r[0]] = (part, units, paid / units if units else np.nan, first_buy)
+        d = pd.DataFrame.from_dict(state, orient="index", columns=["Part %", "Units", "Average buy price", "Held since"])
         d = d.reindex(days, method="ffill")
         d["Price / NAV"] = s.reindex(days, method="ffill")
         d = d[d["Units"] > 0]
@@ -134,7 +136,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     h["_o"] = h["Index"].map(INDICES.index)
     h = h.sort_values(["Date", "_o", "Value"], ascending=[True, True, False]).drop(columns="_o").reset_index(drop=True)
     h["Index"] = h["Index"].map(SHOWN)
-    h = h[["Date", "Index", "Scheme", "Held since", "Units", "Average buy price", "Price / NAV", "Value", "Weight %", "Return %"]]
+    h = h[["Date", "Index", "Scheme", "Part %", "Held since", "Units", "Average buy price", "Price / NAV", "Value", "Weight %", "Return %"]]
 
     daily = pd.DataFrame({"Portfolio value": value, "Day change %": value.pct_change() * 100,
                           "Growth since start %": (value / amount - 1) * 100})
@@ -143,7 +145,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
         s = gold if n == "Gold" else tri[n]
         daily[SHOWN[n] + ("" if n == "Gold" else " TRI")] = s.reindex(days, method="ffill")
     t["Index"] = t["Index"].map(SHOWN)
-    t = t[["Date", "Action", "Index", "Scheme", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Reason", "_bar"]]
+    t = t[["Date", "Action", "Index", "Scheme", "Part %", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Return %", "Reason", "_bar"]]
     return {"weekly": weekly_table(prices, data, min(targets), lag, rank_w), "trades": t, "holdings": h,
             "daily": daily.rename_axis("Date").reset_index()}
 
@@ -177,13 +179,20 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
             ("14. Months used for the edge", "Only months whose 1-year result was already known on the buy date." if basis == mf_zone.KNOWN else
              "Every month between the Start and End date. This includes results from after the buy, so the back-test looks better than real life."),
             ("15. Which fund is bought", f"Each fund gets its best edge of the last {mf_zone.LOOKBACK} months. Highest edge wins; ties go to the higher sigma-row total, then "
-             f"IR-column total, then bigger AUM (today's AUM is used for every date). The edge must be above {mf_zone.MIN_EDGE:g}. "
-             "A fund already held is skipped if another qualifies. If none qualifies, the index itself is held."),
-            ("16. Weight goes up", "The extra money buys a new fund. Funds already held are not touched."),
-            ("17. Weight goes down", "Money is taken from the oldest fund of that index first."),
-            ("18. One year", "A fund held for more than 1 year is sold and a new pick replaces it. Gold is not replaced."),
-            ("19. Small holdings", f"A holding below {mfp.MIN_HOLDING:.0%} of the portfolio is merged into the biggest fund of the same index. "
-             f"New money below {mfp.MIN_HOLDING:.0%} also goes to that fund."),
+             f"IR-column total, then bigger AUM (today's AUM is used for every date). Funds with an edge above {mf_zone.MIN_EDGE:g} come first. "
+             f"If there are too few, an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. "
+             "One fund never fills two parts. A part for which no other fund passes " + ("gets the next best fund." if mfp.NEXT_BEST else "holds the index.")
+             + " The trade's reason says which."),
+            ("16. How many funds", "The weight of an index is split into parts and every part is a different fund: "
+             + "; ".join(f"{w}% = {' + '.join(f'{p}%' for p in mfp.parts_of(w / 100))}" for w in rank_w if w)
+             + ". The best fund gets the first part, the second best the next one. Gold is always one GOLDBEES holding."),
+            ("17. Weight goes up", "Only the missing parts are bought, each in a new fund. Funds already held are not touched. "
+             "Money from the parts sold that day is shared between the new parts in proportion to their size."),
+            ("18. Weight goes down", "Whole parts are sold until the parts of the new weight are left. If there is a choice between funds with "
+             "the same part, the oldest goes first (FIFO); if they were bought on the same day, the one with the lower return goes. Exception: "
+             + ", ".join(f"{a}% → {b}%" for a, b in sorted(mfp.LOW_RETURN_FIRST)) + " always sells the one with the lower return since it was bought."),
+            ("19. How long a fund is held", f"At most {mfp.MAX_YEARS} years. If no signal has sold it by then, it is sold and the best new pick takes over its part. "
+             "It is bought again only if it still passes step 15 and no new fund does. Gold is not replaced."),
             ("20. Prices used for trades", "Fund NAV (regular plan, growth), GOLDBEES price or index TRI on the last trading day of the week. "
              + (f"Cost {cost:.2%} on every rupee traded." if cost else "No costs, exit load or tax."))]
     return out
@@ -241,8 +250,9 @@ def to_excel(res: dict, look: date, amount: float, rules: list, basis: str, span
             if back[i] in mfp.CATEGORY:
                 q = mf_zone.rank_schemes(mfp.CATEGORY[back[i]], d, basis, span).copy()
                 q.insert(0, "Category", mfp.CATEGORY[back[i]]), q.insert(0, "Buy date", d)
-                got = t.loc[t["Date"].eq(d) & t["Action"].eq("BUY"), "Scheme"]
-                q.insert(3, "Bought", np.where(q["Scheme"].isin(got), "Yes", ""))
+                got = t[t["Date"].eq(d) & t["Action"].eq("BUY") & t["Index"].eq(i) & ~t["Scheme"].isin(mfp.INDEX_FUND.values())]
+                q.insert(3, "Bought", np.where(q["Scheme"].isin(got["Scheme"]), "Yes", ""))
+                q.insert(4, "Part %", q["Scheme"].map(got.groupby("Scheme")["Part %"].sum()))
                 rank.append(q)
         if rank:
             sheet("Fund ranking", pd.concat(rank, ignore_index=True), {"Scheme": 38})
@@ -318,12 +328,12 @@ def to_excel(res: dict, look: date, amount: float, rules: list, basis: str, span
         r += slots + 3
         top.write(r, 0, "4. Latest trades up to this date, newest first", title)
         cols = [c for c in t.columns if c not in ("Portfolio value", "Bought on")]
-        order = ["Date", "Scheme", "Action", "Index", "Price / NAV", "Units", "Amount", "Reason"]
+        order = ["Date", "Scheme", "Action", "Index", "Part %", "Price / NAV", "Units", "Amount", "Return %", "Reason"]
         for k, x in enumerate(order):
             top.write(r + 1, k, x, head)
         for a in range(12):
             for k, x in enumerate(order):
-                f = {"Date": day, "Units": four, "Price / NAV": four, "Amount": big}.get(x, txt)
+                f = {"Date": day, "Units": four, "Price / NAV": four, "Amount": big, "Return %": F(num_format="#,##0.00;-#,##0.00;")}.get(x, txt)
                 top.write_formula(r + 2 + a, k, f"=IF({a}<$H$7,INDEX(Trades!${col(t, x)}$2:${col(t, x)}${nt},$H$7-{a}),\"\")", f)
         top.freeze_panes(3, 0)
         top.activate()
@@ -396,10 +406,14 @@ def render(oldest_first: bool = True) -> None:
         "Held since": dcol(format="DD/MM/YYYY"), "Units": num(format="%.4f"), "Average buy price": num(format="%.4f"),
         "Price / NAV": num(format="%.4f"), "Value": num("Value (₹)", format="%.0f"), "Weight %": num(format="%.1f"), "Return %": num(format="%.1f")})
 
+    st.caption("Part % is the size the fund was bought for; Weight % is what it has grown or shrunk to. "
+               + "; ".join(f"{w}% = {' + '.join(map(str, mfp.parts_of(w / 100)))}" for w in rank_w if w) + ". Gold is one holding.")
+
     st.subheader("4. Trades up to this date")
     st.dataframe(t[t["Date"] <= day].drop(columns="_bar").iloc[::-1], hide_index=True, width="stretch", height=300, column_config={
         "Date": dcol(format="DD/MM/YYYY"), "Bought on": dcol(format="DD/MM/YYYY"), "Price / NAV": num(format="%.4f"),
-        "Units": num(format="%.4f"), "Amount": num("Amount (₹)", format="%.0f"), "Portfolio value": num(format="%.0f")})
+        "Units": num(format="%.4f"), "Amount": num("Amount (₹)", format="%.0f"), "Portfolio value": num(format="%.0f"),
+        "Return %": num(format="%.1f")})
 
     st.subheader(f"5. Fund scores on {w['Week (trade day)']:%d %b %Y}")
     span = (start, end)

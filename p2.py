@@ -9,7 +9,7 @@ IR   -> data_ir/<Category>/<scheme> (<code>).csv  and  data_ir/ir_summary.csv
 import csv
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
@@ -18,7 +18,9 @@ import download_tri
 import ir_store
 
 LIST_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"  # today's scheme list
-HISTORY_URL = "https://api.mfapi.in/mf/{}"                   # full NAV history
+HISTORY_URL = "https://api.mfapi.in/mf/{}"                   # full NAV history (can be days late)
+RECENT_URL = "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt={}&todt={}"
+RECENT_DAYS = 15                                             # these days are also taken from AMFI
 DATA = Path(__file__).resolve().parent / "data_regular"
 CATEGORIES = {"Equity Scheme - Large Cap Fund": "Large Cap",
               "Equity Scheme - Mid Cap Fund": "Mid Cap",
@@ -52,9 +54,50 @@ def get(url):
             time.sleep(5)
 
 
-def find_schemes():
+def amfi_navs(text):
+    """{scheme code: {date: NAV}} from an AMFI file. Columns are found by their heading."""
+    navs, header = {}, None
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(";")]
+        if parts[0] == "Scheme Code":
+            header = parts
+        elif header and len(parts) == len(header):
+            row = dict(zip(header, parts))
+            try:
+                day = datetime.strptime(row["Date"], "%d-%b-%Y").date().isoformat()
+                if float(row["Net Asset Value"]) > 0:
+                    navs.setdefault(row["Scheme Code"], {})[day] = row["Net Asset Value"]
+            except ValueError:  # "N.A."
+                continue
+    return navs
+
+
+def recent_navs(list_text):
+    """Latest NAVs straight from AMFI, because mfapi.in is sometimes days late."""
+    navs = amfi_navs(list_text)
+    today = date.today()
+    start = today - timedelta(days=RECENT_DAYS)
+    try:
+        url = RECENT_URL.format(start.strftime("%d-%b-%Y"), today.strftime("%d-%b-%Y"))
+        for code, days in amfi_navs(get(url).content.decode("utf-8-sig", errors="replace")).items():
+            navs.setdefault(code, {}).update(days)
+    except requests.RequestException as e:
+        print(f"AMFI recent history failed, only the latest day is used: {e}")
+    return navs
+
+
+def saved_navs(category, code):
+    """{date: NAV} already on disk, so a day once saved is never lost."""
+    rows = {}
+    for path in (DATA / category).glob(f"*({code}).csv"):
+        with path.open(newline="", encoding="utf-8") as f:
+            rows.update((r["Date"], r["NAV"]) for r in csv.DictReader(f))
+    return rows
+
+
+def find_schemes(text):
     """Regular + Growth schemes under the three category headings."""
-    lines = get(LIST_URL).content.decode("utf-8-sig", errors="replace").splitlines()
+    lines = text.splitlines()
     header = lines[0].split(";")
     schemes, category = [], None
     for line in lines[1:]:
@@ -80,7 +123,8 @@ def write(path, header, rows):
 
 
 def main():
-    schemes = find_schemes()
+    list_text = get(LIST_URL).content.decode("utf-8-sig", errors="replace")
+    schemes = find_schemes(list_text)
     if not schemes:
         raise RuntimeError("No schemes found, files not changed")
     found = {code for _, code, _ in schemes}
@@ -90,6 +134,7 @@ def main():
                 schemes.append((category, code, f"{amc} {category} Fund"))
     print(f"{len(schemes)} schemes found", flush=True)
 
+    recent = recent_navs(list_text)
     results, failed = [], []
     for n, (category, code, name) in enumerate(schemes, 1):
         print(f"{n}/{len(schemes)} {name}", flush=True)
@@ -98,13 +143,17 @@ def main():
             data = reply["data"]
             if code in EXTRA[category].values():  # show the real name, to check the code
                 print(f"  {code} = {reply.get('meta', {}).get('scheme_name')}")
-            rows = sorted(
-                [datetime.strptime(d["date"], "%d-%m-%Y").date().isoformat(), d["nav"]]
-                for d in data)
+            history = {datetime.strptime(d["date"], "%d-%m-%Y").date().isoformat(): d["nav"] for d in data}
         except (requests.RequestException, ValueError, KeyError) as e:
-            rows = []
-            print(f"  failed: {e}")
-        if rows:
+            history = {}
+            print(f"  mfapi failed: {e}")
+        old = saved_navs(category, code)
+        if history or old:  # never start a new file from AMFI's few recent days only
+            merged = {**old, **history}
+            for day, nav in recent.get(code, {}).items():
+                merged.setdefault(day, nav)  # AMFI fills only the days that are missing
+            rows = sorted(merged.items())
+            print(f"  up to {rows[-1][0]} (mfapi: {max(history, default='no data')})")
             results.append((category, code, name, rows))
         else:
             failed.append(name)
@@ -122,6 +171,9 @@ def main():
                 old.unlink()
 
     print(f"Done. {len(results)} files saved in {DATA}")
+    if results:
+        newest = [rows[-1][0] for *_, rows in results]
+        print(f"Latest NAV date: {max(newest)} in {newest.count(max(newest))} of {len(newest)} files")
     if failed:
         print(f"{len(failed)} failed, their old files are unchanged: {failed}")
 

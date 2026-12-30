@@ -6,7 +6,8 @@ The page gets results only: values, returns and the funds held now. No signals, 
 reasons are sent to the browser. The internal tabs are in admin_app.py, behind the "Team login" button at the
 bottom. If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
 the internal tabs open only on this computer (localhost), never online. All portfolio rules come from the
-existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); nothing is copied here.
+existing backend (mf_portfolio.py, mf_zone.py, dashboard.py), and the results from portfolio_data.py, which
+app1.py uses too: both pages show the same numbers.
 """
 import hmac
 import io
@@ -31,51 +32,27 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
 
 import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
-from common import CHANNEL_WIDTH, GOLD_SHEET_ID, WEEKS_1Y, make_signal  # noqa: E402
+import portfolio_data as pdata  # noqa: E402
+from common import GOLD_SHEET_ID  # noqa: E402
 from dashboard import WEIGHT_SCHEMES  # noqa: E402
-from portfolio import TRI_FILE, build_targets, rebalance_bars  # noqa: E402
+from portfolio import TRI_FILE, yearly_returns  # noqa: E402
+from portfolio_data import COST, MIN_DOUBLED, ONLY_KNOWN_DATA  # noqa: E402  (change them there)
 
 # ---------------------------------------------------------------- settings (not shown to the client)
 
-# True  = every decision uses only what was known on that date. Safe to show to a client.
-# False = the signals and fund scores also use later data, so results look better than anyone could
-#         have got. The page then shows a warning at the top.
-ONLY_KNOWN_DATA = True
-
 START = mfp.HISTORY_START
 SCHEME = next(iter(WEIGHT_SCHEMES))     # the default weights of the backend
-COST = 0.0                  # share of every rupee bought or sold, e.g. 0.001 = 0.1%
-LAG = 1                     # trade one week after the signal, as in the backend
-MIN_DOUBLED = 0.95          # below this share of start dates doubled, a figure is not final
 GOLD_DAILY_GID = 0          # daily GOLDBEES tab in the gold Google Sheet
 STORMS = 6                  # how many market falls to show
 
 OURS, BENCH = "Our portfolio", "Nifty 500"
 TRI_LINES = {"Nifty 100": "nifty100_tri.csv", "Midcap 100": "midcap100_tri.csv", "Smallcap 100": "smallcap100_tri.csv"}
+# line on this page -> its name in portfolio_data.py
+SAME = {OURS: pdata.FUND, BENCH: pdata.BENCH, **{n: f"{n} TRI" for n in TRI_LINES}}
 ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
 # ---------------------------------------------------------------- calculation
-
-def signals_known_then(data: dict) -> dict:
-    """The backend's signals, but each week's channel is fitted only on the weeks up to it."""
-    out = {}
-    for title, df in data.items():
-        df = df.copy()
-        ratio = df["Ratio"].to_numpy(float)
-        lower, upper = np.full(len(df), np.nan), np.full(len(df), np.nan)
-        for n in range(WEEKS_1Y, len(df) + 1):
-            x, y = np.arange(1, n + 1), ratio[:n]
-            slope, intercept = np.polyfit(x, y, 1)
-            line = intercept + slope * x
-            width = CHANNEL_WIDTH * (y - line).std()
-            lower[n - 1], upper[n - 1] = line[-1] - width, line[-1] + width
-        df["Ratio - Lower channel"], df["Upper channel - Ratio"] = ratio - lower, upper - ratio
-        df["Signal"] = make_signal(df, title)
-        df["Held"] = df["Signal"].where(df["Signal"] != "avoid").ffill().fillna("none")
-        out[title] = df
-    return out
-
 
 def read_tri(file: str) -> pd.Series:
     d = pd.read_csv(TRI_FILE.parent / file, parse_dates=["Date"]).dropna().drop_duplicates("Date", keep="last")
@@ -138,30 +115,31 @@ def fund_name(name: str) -> str:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def calculate(stamp: tuple) -> dict:
-    """{"nav": one column per line, every trading day, first day = 100; "held": funds held at the end}"""
-    prices, data, _ = mfp.index_inputs()
-    if ONLY_KNOWN_DATA:
-        data = signals_known_then(data)
+    """{"nav": one column per line, every trading day, first day = 100; "week": app1.py's own weekly values;
+    "held": funds held at the end; "stats" and "doubling": app1.py's figures}"""
+    prices, _ = pdata.inputs()
     end = min(prices["Date"].iloc[-1].date(), mf_zone.last_ir_day())
+    res = pdata.calculate(START, end, WEIGHT_SCHEMES[SCHEME], stamp)
+    week = pd.DataFrame({n: res["curves"][name] for n, name in SAME.items()})
     prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
-    targets, _ = build_targets(data, prices, rebalance_bars(prices["Date"], pd.Timestamp(START), 0), LAG,
-                               only_on_change=True, rank_w=WEIGHT_SCHEMES[SCHEME])
-    basis = mf_zone.KNOWN if ONLY_KNOWN_DATA else mf_zone.WHOLE
-    px = mfp.Prices(prices)
-    eq, trades, held = mfp.run(px, targets, mfp.zone_picker(basis, (START, end)), COST, 100_000)
     tri = {n: read_tri(f) for n, f in TRI_LINES.items()} | {BENCH: read_tri(TRI_FILE.name)}
     gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
-    nav = pd.DataFrame({OURS: daily_value(px, trades, eq, tri, gold)})
+    nav = pd.DataFrame({OURS: daily_value(mfp.Prices(prices), res["trades"], week[OURS], tri, gold)})
     for n in (BENCH, *TRI_LINES):
-        nav[n] = tri[n].reindex(nav.index, method="ffill")
+        # the days between two weekly values come from the TRI file, on the same scale as the weekly values
+        day = tri[n].reindex(nav.index, method="ffill")
+        scale = (week[n] / day.reindex(week.index)).reindex(nav.index, method="ffill")
+        nav[n] = day * scale
+    nav.loc[week.index, list(week)] = week                      # every weekly value is exactly the one of app1.py
     nav["Gold"] = gold.reindex(nav.index, method="ffill")
     if nav.isna().any().any():
         raise ValueError("a line has missing prices")
     nav = nav / nav.iloc[0] * 100
+    held = res["held"]
     held = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name),
                          "Share": held["Weight %"] / 100})
     held = held.groupby(["Type", "Fund"], as_index=False)["Share"].sum()      # nothing about why or when is kept
-    return {"nav": nav, "held": held}
+    return {"nav": nav, "week": week, "held": held, "stats": res["ratios"], "doubling": res["doubling"]}
 
 
 def years_between(a, b) -> float:
@@ -188,11 +166,6 @@ def trailing(nav: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).T
 
 
-def by_year(nav: pd.DataFrame) -> pd.DataFrame:
-    ends = nav.groupby(nav.index.year).last()
-    return ends / ends.shift(1).fillna(nav.iloc[0]) - 1
-
-
 def by_month(s: pd.Series) -> pd.Series:
     ends = s.groupby(s.index.to_period("M")).last()
     return ends / ends.shift(1).fillna(s.iloc[0]) - 1
@@ -204,23 +177,6 @@ def rolling(nav: pd.DataFrame, years: int) -> pd.DataFrame:
     ok = ends <= nav.index[-1]
     end = nav.reindex(ends[ok], method="ffill")
     return pd.DataFrame((end.to_numpy() / nav[ok].to_numpy()) ** (1 / years) - 1, index=nav.index[ok], columns=nav.columns)
-
-
-@st.cache_data(show_spinner=False, max_entries=4)
-def doubling(nav: pd.DataFrame) -> tuple:
-    """(average years to double by start year, share of start dates that doubled)."""
-    day = nav.index.to_numpy()
-    out = pd.DataFrame(np.nan, index=nav.index, columns=nav.columns)
-    for n in nav:
-        v, col = nav[n].to_numpy(), np.full(len(nav), np.nan)
-        for i in range(len(v) - 1):
-            hit = v[i + 1:] >= 2 * v[i]
-            j = hit.argmax()
-            if hit[j]:
-                col[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D") / 365
-        out[n] = col
-    g = out.groupby(out.index.year)
-    return g.mean(), g.count().div(g.size(), axis=0)
 
 
 def quarters(s: pd.Series) -> list:
@@ -293,21 +249,30 @@ def day_number(day) -> int:
     return (pd.Timestamp(day) - pd.Timestamp(0)).days
 
 
-def page_data(nav: pd.DataFrame, held: pd.DataFrame) -> dict:
+def page_data(res: dict) -> dict:
     """Everything the browser gets. Results only."""
+    nav, week, held, stats = res["nav"], res["week"], res["held"], res["stats"]
     two = nav[[OURS, BENCH]]
-    months = two.apply(by_month)
+    # months are taken from the weekly values too, so that the months of a year add up to app1.py's year
+    months = week[[OURS, BENCH]].apply(by_month)
+    yearly = yearly_returns({n: week[n] for n in (OURS, BENCH)}, pdata.AMOUNT) / 100
     fell = months[months[BENCH] < 0].mean()
     names = [OURS, *TRI_LINES, "Gold"]
-    years, share = doubling(nav[names])
+    d = res["doubling"].assign(Line=lambda x: x["Line"].str.removesuffix(" TRI"))
+    years, share = (d.pivot(index="Year", columns="Line", values=c)[names] for c in ("Years", "Share"))
     full = years[(share == 1).all(axis=1)]
     rolls = {n: rolling(two, n)[OURS] for n in (1, 3, 5, 7, 10)}
     return {
         "days": [day_number(d) for d in nav.index], "nav": {n: nav[n].round(4).tolist() for n in nav},
         "held": held[["Type", "Fund", "Share"]].values.tolist(),
-        "cagr": two.apply(cagr).tolist(), "worst": two.apply(lambda s: fall(s).min()).tolist(),
+        "cagr": [stats[SAME[n]]["CAGR %"] / 100 for n in two],
+        "worst": [stats[SAME[n]]["Max drawdown %"] / 100 for n in two],
+        "falls": {"days": [day_number(x) for x in week.index], **{n: fall(week[n]).round(6).tolist() for n in two}},
+        "stats": [[n, m["Final value"], *(m[k] / 100 if k in m else None for k in
+                   ("CAGR %", "Total return %", "Volatility %", "Max drawdown %", "Alpha %")),
+                   *(m.get(k) for k in ("Beta", "Sharpe", "Sortino", "Calmar", "Information ratio"))] for n, m in stats.items()],
         "capture": {"n": int((months[BENCH] < 0).sum()), "down": fell.tolist()},
-        "years": [[int(y), *r] for y, r in zip(by_year(two).index, by_year(two).values.tolist())],
+        "years": [[int(y), *r] for y, r in zip(yearly.index, yearly.values.tolist())],
         "months": [[p.year, p.month, v] for p, v in months[OURS].items()],
         "trailing": [[n, *r] for n, r in zip(trailing(two).index, trailing(two).values.tolist())],
         "rolling": [[n, r.min(), r.mean(), r.max(), (r > 0).mean()] for n, r in rolls.items() if len(r) >= 250],
@@ -323,8 +288,7 @@ def page_data(nav: pd.DataFrame, held: pd.DataFrame) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def page_html(stamp: tuple) -> str:
-    res = calculate(stamp)
-    data = json.dumps(page_data(res["nav"], res["held"]), ensure_ascii=False, allow_nan=False, default=float)
+    data = json.dumps(page_data(calculate(stamp)), ensure_ascii=False, allow_nan=False, default=float)
     return PAGE.replace("__DATA__", data.replace("</", "<\\/"))
 
 
@@ -556,24 +520,25 @@ function storms(){const S=D.storms,better=S.filter(s=>s.ours>s.mkt).length;
  view.innerHTML=`<div class="top"><div><h1>It fell less in ${better} of ${S.length} big market falls</h1><p class="sub">The deepest falls of Nifty 500 since 2010, and what the portfolio did over the same days (back-tested). Choose one to look closer.</p></div></div>
  <div class="grid g2" style="grid-template-columns:${innerWidth>1050?"2fr 3fr":"1fr"}"><div class="panel" style="padding:10px">${S.map((s,i)=>`<button class="storm" data-i="${i}" aria-pressed="${i==pick}"><b>${s.name||mon(s.high)+" to "+mon(s.low)}</b>${pair(s.ours,s.mkt,x=>pc(x,1))}</button>`).join("")}</div>
  <div class="panel"><h2 id="sh"></h2><p class="sub" id="sp" style="margin-bottom:12px"></p>${key([OURS,MKT])}<div class="chart" id="sc"></div></div></div>
- <div class="panel" style="margin-top:16px"><h2>The portfolio's own biggest fall was ${pc(-D.worst[0])}</h2><p class="sub" style="margin-bottom:10px">Nifty 500's was ${pc(-D.worst[1])}. The chart shows how far each was below its previous high.</p>${key([OURS,MKT])}<div class="chart" id="dd"></div></div>`;
+ <div class="panel" style="margin-top:16px"><h2>The portfolio's own biggest fall was ${pc(-D.worst[0])}</h2><p class="sub" style="margin-bottom:10px">Nifty 500's was ${pc(-D.worst[1])}. The chart shows how far each was below its previous high, week by week.</p>${key([OURS,MKT])}<div class="chart" id="dd"></div></div>`;
  const go=()=>{redraw=[];const s=S[pick],a=Math.max(0,at(s.high)-15),z=Math.min(N-1,at(s.back||T[N-1])+15),b=at(s.high),k=T.slice(a,z+1),f=n=>V[n].slice(a,z+1).map(v=>v/V[n][b]*1e5);
   view.querySelectorAll(".storm").forEach((q,i)=>q.setAttribute("aria-pressed",i==pick));$("#sh").textContent=s.name||`${mon(s.high)} to ${mon(s.low)}`;
   $("#sp").textContent=`₹1,00,000 at the market high on ${fd(s.high)} was ${inr(1e5*(1+s.ours))} in the portfolio and ${inr(1e5*(1+s.mkt))} in Nifty 500 at the market low on ${fd(s.low)}. ${s.back?`Nifty 500 was back at its high on ${fd(s.back)}.`:"Nifty 500 has not reached that high again yet."}`;
   lines($("#sc"),{days:k,series:[{n:OURS,v:f(OURS),c:C[OURS],w:3},{n:MKT,v:f(MKT),c:C[MKT]}],bands:[[s.high,s.low]],h:340,fmt:inr,fmtAxis:short,label:"Value during this fall"});
-  const dd=n=>{let m=0;return V[n].map(v=>{m=Math.max(m,v);return v/m-1})};lines($("#dd"),{days:T,series:[{n:OURS,v:dd(OURS),c:C[OURS],w:2,area:1},{n:MKT,v:dd(MKT),c:C[MKT],w:1.5}],h:230,low:1,zeroTop:1,fmt:x=>pc(x),fmtAxis:x=>Math.round(x*100)+"%",label:"Fall from previous high"});fit()};
+  const dd=n=>D.falls[n];lines($("#dd"),{days:D.falls.days,series:[{n:OURS,v:dd(OURS),c:C[OURS],w:2,area:1},{n:MKT,v:dd(MKT),c:C[MKT],w:1.5}],h:230,low:1,zeroTop:1,fmt:x=>pc(x),fmtAxis:x=>Math.round(x*100)+"%",label:"Fall from previous high"});fit()};
  view.querySelectorAll(".storm").forEach(q=>q.onclick=()=>{pick=+q.dataset.i;go()});go()}
 
 function returns(){const M=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],yr=Object.fromEntries(D.years.map(r=>[r[0],r])),col=v=>{const t=Math.min(1,Math.abs(v)/.1)**.8,a=[32,55,104],b=v<0?[184,50,82]:[15,128,112];return`rgb(${a.map((q,i)=>Math.round(q+(b[i]-q)*t))})`},ys=[...new Set(D.months.map(r=>r[0]))].reverse(),mm={};D.months.forEach(r=>mm[r[0]+"-"+r[1]]=r[2]);const pos=D.months.filter(r=>r[2]>0).length;
  view.innerHTML=`<div class="top"><div><h1>${pos} of ${D.months.length} months ended higher</h1><p class="sub">Back-tested returns up to ${fd(T[N-1])}. Costs and tax are not deducted.</p></div></div>
- <div class="panel"><h2>Every month of the portfolio</h2><div class="scroll" style="margin-top:8px"><table class="heat"><tr><th></th>${M.map(m=>`<th>${m}</th>`).join("")}<th>Year</th></tr>${ys.map(y=>`<tr><th>${y}</th>${M.map((_,i)=>{const v=mm[y+"-"+(i+1)];return v==null?"<td></td>":`<td style="background:${col(v)}">${(v*100).toFixed(1).replace("-","−")}</td>`}).join("")}<td class="y">${pc(yr[y][1],1)}</td></tr>`).join("")}</table></div><p class="sub" style="font-size:14px">All figures in %. Green = gain, red = loss.</p></div>
+ <div class="panel"><h2>Every month of the portfolio</h2><div class="scroll" style="margin-top:8px"><table class="heat"><tr><th></th>${M.map(m=>`<th>${m}</th>`).join("")}<th>Year</th></tr>${ys.map(y=>`<tr><th>${y}</th>${M.map((_,i)=>{const v=mm[y+"-"+(i+1)];return v==null?"<td></td>":`<td style="background:${col(v)}">${(v*100).toFixed(1).replace("-","−")}</td>`}).join("")}<td class="y">${pc(yr[y][1],1)}</td></tr>`).join("")}</table></div><p class="sub" style="font-size:14px">All figures in %, from weekly values. Green = gain, red = loss.</p></div>
  <div class="panel" style="margin-top:16px"><h2>Year by year against Nifty 500</h2>${key([OURS,MKT])}<div class="chart" id="yc"></div></div>
  <div class="grid g11"><div class="panel"><h2>Returns to date</h2><p class="sub">Longer than 1 year = per year</p><table><tr><th>Period</th><th>Portfolio</th><th>Nifty 500</th></tr>${D.trailing.map(r=>`<tr><td>${r[0]}</td><td><b>${pc(r[1],1)}</b></td><td>${pc(r[2],1)}</td></tr>`).join("")}</table></div>
- <div class="panel"><h2>Does holding longer help?</h2><p class="sub">Return per year, for every possible start day</p><table><tr><th>Held for</th><th>Worst</th><th>Average</th><th>Best</th><th>Made money</th></tr>${D.rolling.map(r=>`<tr><td>${r[0]} year${r[0]>1?"s":""}</td><td>${pc(r[1],1)}</td><td><b>${pc(r[2],1)}</b></td><td>${pc(r[3],1)}</td><td>${Math.floor(r[4]*100)}%</td></tr>`).join("")}</table></div></div>`;
+ <div class="panel"><h2>Does holding longer help?</h2><p class="sub">Return per year, for every possible start day</p><table><tr><th>Held for</th><th>Worst</th><th>Average</th><th>Best</th><th>Made money</th></tr>${D.rolling.map(r=>`<tr><td>${r[0]} year${r[0]>1?"s":""}</td><td>${pc(r[1],1)}</td><td><b>${pc(r[2],1)}</b></td><td>${pc(r[3],1)}</td><td>${Math.floor(r[4]*100)}%</td></tr>`).join("")}</table></div></div>
+ <div class="panel" style="margin-top:16px"><h2>All the figures</h2><p class="sub">${inr(1e5)} invested on ${fd(T[0])}. Index only = the same weights and dates, with indices and gold instead of funds.</p><div class="scroll"><table><tr><th></th>${["Final value","Per year","Total return","Volatility","Biggest fall","Alpha","Beta","Sharpe","Sortino","Calmar","Information ratio"].map(x=>`<th>${x}</th>`).join("")}</tr>${D.stats.map(r=>`<tr><td>${r[0]}</td><td><b>${inr(r[1])}</b></td>${r.slice(2,7).map((v,i)=>`<td>${pc(v,i==4)}</td>`).join("")}${r.slice(7).map(v=>`<td>${v==null?"–":v.toFixed(2).replace("-","−")}</td>`).join("")}</tr>`).join("")}</table></div></div>`;
  groups($("#yc"),{rows:D.years.map(r=>({x:r[0],v:[r[1],r[2]]})),names:[OURS,MKT],axis:t=>Math.round(t*100)+"%",fmt:x=>pc(x,1),label:"Return in each year"})}
 
 function doubling(){const d=D.doubling,A=d.avg,srt=A?Object.entries(A).sort((a,b)=>a[1]-b[1]):[],mx=A?srt[srt.length-1][1]:1;
- view.innerHTML=`<div class="top"><div><h1>${A?`Money doubled in ${A[OURS].toFixed(1)} years on average`:"Years to double the money"}</h1><p class="sub">Back-tested. Every trading day is treated as a separate start${A?`, for money invested from ${d.from} to ${d.to}`:""}.</p></div></div>
+ view.innerHTML=`<div class="top"><div><h1>${A?`Money doubled in ${A[OURS].toFixed(1)} years on average`:"Years to double the money"}</h1><p class="sub">Back-tested. Every date is treated as a separate start${A?`, for money invested from ${d.from} to ${d.to}`:""}. On this tab, "Our portfolio" holds the indices and gold on the same dates, not the funds.</p></div></div>
  ${A?`<div class="panel"><h2>The race to double</h2><p class="sub">Shorter bar = faster</p><div class="bars">${srt.map(([n,v])=>`<span>${n}</span><div><i style="width:${v/mx*80}%;background:${C[n]}"></i><b>${v.toFixed(1)} years</b></div>`).join("")}</div></div>`:""}
  <div class="panel" style="margin-top:16px"><h2>Every starting year</h2><p class="sub" style="margin-bottom:8px">Years needed to double</p>${key(d.names)}<div class="chart" id="dc"></div><p class="sub" style="font-size:14.5px;margin-top:8px">Faded bar = too early to judge: only some start days of that year have doubled, so the final number will probably be higher. No bar = nothing has doubled yet.</p>
  <details><summary>See the numbers</summary><div class="scroll"><table><tr><th>Start year</th>${d.names.map(n=>`<th>${n}</th>`).join("")}</tr>${d.rows.map(r=>`<tr><td>${r.x}</td>${r.v.map((v,i)=>`<td>${v==null?"Not yet":v.toFixed(1)+(r.soft[i]?"*":"")}</td>`).join("")}</tr>`).join("")}</table></div><p class="sub">* Too early to judge.</p></details></div>`;

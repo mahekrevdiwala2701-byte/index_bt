@@ -14,7 +14,10 @@ Picking a scheme on a day (the score of a zone is also called its edge):
      (bought in May: May, April and March) and take the highest edge of the 3 months
   2. same edge       -> higher Grand Total of the sigma row, then of the IR column
   3. still the same  -> biggest AUM
-  A zone counts only if its edge is above 1. If no scheme has one, nothing is picked.
+  A. Schemes with an edge above 1 in those 3 months come first.
+  B. Then schemes with an edge above 0.8 when a 4th month is added (bought in May: February).
+  C. All others are never picked.
+  Inside A and B the order is the one of steps 1 to 3.
 With "Selected dates", the zones are built only from the days between the Start and End date.
 """
 import io
@@ -42,8 +45,11 @@ SIGMA_LABELS = ["< 35", "35 - 40", "40 - 45", "45 - 50", "50 - 55", "55 - 60", "
 NO_LOSS = 5.0                                   # gain / loss when a zone has no losing month
 TOTAL = "Grand Total"
 LOOKBACK = 3                                    # months checked for a pick: the month of the day + 2 before it
-MIN_EDGE = 1.0                                  # a zone score must be above this for a scheme to be picked
-EDGE_COLUMNS = ["Edge this month", *[f"Edge {k} month{'s' if k > 1 else ''} back" for k in range(1, LOOKBACK)]]
+LOOKBACK_MORE = 4                               # months checked for a scheme without a good edge in LOOKBACK months
+MIN_EDGE = 1.0                                  # a scheme with a zone score above this is picked before the others
+MIN_EDGE_MORE = 0.8                             # the same limit when LOOKBACK_MORE months are checked
+PICK_LABELS = ["Yes", f"Yes, with {LOOKBACK_MORE} months", "No"]                      # groups A, B and C
+EDGE_COLUMNS = ["Edge this month", *[f"Edge {k} month{'s' if k > 1 else ''} back" for k in range(1, LOOKBACK_MORE)]]
 RANK_COLUMNS = ["Pick order", "Scheme", "Can be picked", "Zone score", "Best month", "Sigma zone", "IR zone",
                 "σ row total", "IR column total", "AUM (₹ crore)", *EDGE_COLUMNS, "IR", "Sigma"]
 
@@ -217,18 +223,18 @@ def zone_scores(category: str, day, basis: str, span: tuple, stamp: tuple) -> pd
 # ---------------------------------------------------------------- pick
 
 def rank_schemes(category: str, day: pd.Timestamp, basis: str = WHOLE, span: tuple = ()) -> pd.DataFrame:
-    """Every scheme on a day, best pick first. Only rows with "Can be picked" = Yes may be bought."""
+    """Every scheme on a day, best pick first. "Can be picked" = its group in PICK_LABELS."""
     return _rank(category, day, basis, span, data_stamp())
 
 
 @st.cache_resource(show_spinner=False, max_entries=5000)
 def _schemes_on(category: str, day: pd.Timestamp, known: bool, stamp: tuple) -> pd.DataFrame:
-    """Zone of every scheme in the month of the day and in the months before it (LOOKBACK in all): one
+    """Zone of every scheme in the month of the day and in the months before it (LOOKBACK_MORE in all): one
     row per scheme and month. IR and sigma are monthly averages, as in Pivot 1; the month of the day
     is averaged only up to that day. A scheme with no IR now is left out, because it cannot be bought.
     Does not depend on the dates picked on the page. Shared: never change it in place."""
     h = daily(category, known, stamp)
-    first = day.to_period("M") - (LOOKBACK - 1)
+    first = day.to_period("M") - (LOOKBACK_MORE - 1)
     lo = np.searchsorted(h.sorted_dates, first.start_time.to_datetime64(), side="left")
     hi = np.searchsorted(h.sorted_dates, day.to_datetime64(), side="right")
     t = h.table.iloc[h.by_date[lo:hi]]
@@ -251,15 +257,21 @@ def _rank(category: str, day: pd.Timestamp, basis: str, span: tuple, stamp: tupl
     # rounding stops tiny float differences from breaking a real tie
     d = d.assign(**{"Zone score": grid[row, col].round(9), "σ row total": grid[row, -1].round(9),
                     "IR column total": grid[-1, col].round(9)})
-    # best first; every scheme then keeps only its best month
-    out = d.sort_values(["Zone score", "σ row total", "IR column total", "AUM (₹ crore)", "Months back"],
-                        ascending=[False, False, False, False, True], na_position="last", kind="stable")
+    # group 0 = above MIN_EDGE in LOOKBACK months, 1 = above MIN_EDGE_MORE in LOOKBACK_MORE months, 2 = neither
+    good = d["Zone score"] > MIN_EDGE
+    early = d["Months back"] < LOOKBACK
+    group = np.where((good & early).groupby(d["Scheme"]).transform("any"), 0,
+                     np.where((d["Zone score"] > MIN_EDGE_MORE).groupby(d["Scheme"]).transform("any"), 1, 2))
+    d["Group"] = group
+    # best first; every scheme then keeps only its best month (group 0 never uses the extra month)
+    out = d[early | (d["Group"] > 0)].sort_values(["Group", "Zone score", "σ row total", "IR column total", "AUM (₹ crore)", "Months back"],
+                        ascending=[True, False, False, False, False, True], na_position="last", kind="stable")
     out = out.drop_duplicates("Scheme").reset_index(drop=True)
     by_month = d.pivot(index="Scheme", columns="Months back", values="Zone score")
     for k, name in enumerate(EDGE_COLUMNS):
         out[name] = out["Scheme"].map(by_month[k]) if k in by_month else np.nan
     out["Best month"] = out["Month"].dt.strftime("%b %Y")
-    out["Can be picked"] = np.where(out["Zone score"] > MIN_EDGE, "Yes", "No")
+    out["Can be picked"] = out["Group"].map(dict(enumerate(PICK_LABELS)))
     out["Pick order"] = range(1, len(out) + 1)
     return out[RANK_COLUMNS]
 

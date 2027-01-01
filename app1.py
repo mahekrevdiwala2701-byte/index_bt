@@ -7,6 +7,7 @@ The "Client app" button opens app.py in the same window, or goes back to it if a
 If admin_password is set in the Streamlit secrets, that password is always asked for. If it is not set,
 the internal tabs open only on this computer (localhost), never online. All portfolio rules
 come from the existing backend (mf_portfolio.py, mf_zone.py, dashboard.py); the results from portfolio_data.py.
+The dates and weights chosen here are used by app.py too, so both pages show the same numbers.
 """
 import hmac
 import logging
@@ -39,22 +40,19 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
                    initial_sidebar_state="collapsed")
 
 import mf_portfolio as mfp  # noqa: E402
-import mf_zone  # noqa: E402
+import portfolio_data as pdata  # noqa: E402
 import tax  # noqa: E402
-from dashboard import INDICES, WEIGHT_SCHEMES  # noqa: E402
+from dashboard import INDICES  # noqa: E402
 from portfolio import drawdown, inr, yearly_returns  # noqa: E402
-from portfolio_data import (AMOUNT, BENCH, COST, DOUBLE_LINES, FUND, INDEX, MIN_DOUBLED, MULTIPLE,  # noqa: E402
-                            ONLY_KNOWN_DATA, OURS, RISK_FREE, calculate, inputs)
+from portfolio_data import (AMOUNT, ASSET, BENCH, COST, DOUBLE_LINES, FUND, INDEX, MIN_DAYS, MIN_DOUBLED, MULTIPLE,  # noqa: E402
+                            ONLY_KNOWN_DATA, OURS, RISK_FREE, SCHEMES, fund_name)
 
 # ---------------------------------------------------------------- settings (not shown to the client)
-
-MIN_DAYS = 365              # yearly figures mean little on a shorter period
 
 COLOURS = {FUND: "#257de0", INDEX: "#f47230", BENCH: "#8b95a5",
            "Nifty 100 TRI": "#12a594", "Midcap 100 TRI": "#6e3fc0", "Smallcap 100 TRI": "#d6409f"}
 COLOURS |= {OURS: COLOURS[INDEX], "Gold": "#b58900"}
 EVERY_YEAR = "Every year"   # first choice in the doubling section: all start years in one chart
-ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
 # ---------------------------------------------------------------- charts
@@ -216,21 +214,8 @@ def admin_gate():
             st.error("Wrong password.")
 
 
-def fund_name(name: str) -> str:
-    """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
-    if name == mfp.GOLD:
-        return "Gold ETF (GOLDBEES)"
-    name = name.split(" (")[0]
-    if name.isupper():
-        keep = {"SBI", "BNP", "OF", "HDFC", "UTI", "ITI", "DSP", "LIC", "MF", "TRUSTMF"}
-        name = " ".join(w if w in keep else w.capitalize() for w in name.split()).replace(" OF ", " of ")
-    return name
-
-
 def holdings_chart(held: pd.DataFrame):
-    h = held.assign(Asset=held["Index"].map(ASSET), Share=held["Weight %"] / 100)
-    h["Fund"] = h["Scheme"].map(fund_name)
-    h = h.groupby(["Asset", "Fund"], as_index=False)["Share"].sum()
+    h = pdata.holdings(held).rename(columns={"Type": "Asset"})
     base = alt.Chart(h).encode(
         y=alt.Y("Fund:N", title=None, sort="-x", axis=alt.Axis(labelLimit=330)),
         x=alt.X("Share:Q", axis=None, scale=alt.Scale(domain=[0, h["Share"].max() * 1.15])),
@@ -354,38 +339,34 @@ def main() -> None:
         st.stop()
     try:
         with st.spinner("Loading the latest data..."):
-            prices, _ = inputs()
-            last = min(prices["Date"].iloc[-1].date(), mf_zone.last_ir_day())
-    except Exception:                                            # noqa: BLE001
+            last = pdata.last_day()
+            chosen = pdata.choice()
+    except Exception as e:                                       # noqa: BLE001
         logging.exception("client dashboard: data could not be loaded")
-        st.error("The latest data could not be loaded. Please try again in a few minutes.")
+        pdata.show_error("The latest data could not be loaded. Please try again in a few minutes.", e)
         return
 
     with st.form("choose"):
         c1, c2, c3, c4 = st.columns([1, 1, 1.2, 1], vertical_alignment="bottom")
-        start = c1.date_input("Start date", mfp.HISTORY_START, min_value=mfp.HISTORY_START, max_value=last,
+        start = c1.date_input("Start date", chosen[0], min_value=mfp.HISTORY_START, max_value=last,
                               format="DD/MM/YYYY")
-        end = c2.date_input("End date", last, min_value=mfp.HISTORY_START, max_value=last, format="DD/MM/YYYY")
-        names = {name.split(" (")[0]: name for name in WEIGHT_SCHEMES}
-        scheme = c3.selectbox("Weights (%)", list(names))
+        end = c2.date_input("End date", chosen[1], min_value=mfp.HISTORY_START, max_value=last, format="DD/MM/YYYY")
+        scheme = c3.selectbox("Weights (%)", list(SCHEMES), index=list(SCHEMES).index(chosen[2]))
         if c4.form_submit_button("Show portfolio", type="primary", width="stretch"):
-            st.session_state["choice"] = (start, end, scheme)
+            if (end - start).days < MIN_DAYS:
+                st.warning("Please choose an end date at least 1 year after the start date.")
+                return
+            pdata.choose(start, end, scheme)
 
-    if "choice" not in st.session_state:
-        st.info("Choose the dates and weights, then press **Show portfolio**.")
-        return
-    start, end, scheme = st.session_state["choice"]
-    if (end - start).days < MIN_DAYS:
-        st.warning("Please choose an end date at least 1 year after the start date.")
-        return
+    start, end, scheme = pdata.choice()
     try:
         with st.spinner("Calculating the portfolio..."):
-            res = calculate(start, end, WEIGHT_SCHEMES[names[scheme]], mf_zone.data_stamp())
-    except Exception:                                            # noqa: BLE001
+            res = pdata.result()
+    except Exception as e:                                       # noqa: BLE001
         logging.exception("client dashboard: %s to %s, %s", start, end, scheme)
-        st.error("The portfolio could not be calculated for these dates. Please try other dates.")
+        pdata.show_error("The portfolio could not be calculated for these dates. Please try other dates.", e)
         return
-    show(res, scheme, WEIGHT_SCHEMES[names[scheme]])
+    show(res, scheme, SCHEMES[scheme])
 
 
 main()

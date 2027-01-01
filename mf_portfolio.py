@@ -22,28 +22,20 @@ Rules
      every month (CHECK_MONTHS) until a scheme passes. Only then is the old one sold and the new one bought.
      When a weight goes down, parts that still wait for a scheme go before any scheme that was picked for the index.
      Cash is held only if no scheme passes on the very first buy, because there is no old scheme to hold then.
-  7. After every sale the money rests: the sale is on day 0 and the new scheme or gold is bought on the 5th trading
-     day after it (WAIT_DAYS), at the NAV of that day. The new scheme is chosen on the day of the sale, because the
-     old one is sold only if a new one passes. The resting money earns nothing. The first buy has no sale before it,
-     so it does not wait. If the signal changes before the 5th day, the planned buy is cancelled and the money goes
-     where the new signal wants it.
-  8. Tax (tax.py) is paid on every sale. Every value is after the tax that is due if all is sold that day.
+  7. Tax (tax.py) is paid on every sale. Every value is after the tax that is due if all is sold that day.
 Gold has no scheme data in this project, so gold is one GOLDBEES holding: rules 2 and 5 do not apply to it.
 """
 import io
-import logging
 import time
 from datetime import date
 
 import altair as alt
 import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
 
 import mf_zone
 import tax
-from common import GOLD_SHEET_ID
 from dashboard import INDICES, WEIGHT_SCHEMES, scheme_text
 from portfolio import (FREQ, TRI_FILE, build_targets, drawdown, inr, load_prices, load_tri,
                        metrics, rebalance_bars, signal_data, tri_curve, yearly_returns)
@@ -52,13 +44,10 @@ CATEGORY = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap"}
 GOLD = "GOLDBEES"
 HISTORY_START = date(2010, 1, 1)               # default Start date, and the earliest one that can be picked
 MAX_YEARS = 1                                  # a scheme held longer than this is swapped for a new scheme
-WAIT_DAYS = 5                                  # trading days between a sale and the buy with its money; 0 = same day
 CHECK_MONTHS = 1                               # no scheme passes: hold the old one and look again after this many months
 CASH = "Cash (no scheme passed yet)"           # only if no scheme passes on the very first buy
 CASH_IN, CASH_OUT = "KEEP CASH", "USE CASH"    # trades of waiting cash; all others start with BUY or SELL
 KEEP = "KEEP SCHEME"                           # not a trade: the old scheme is held because no new one passed
-CANCEL = "CANCEL BUY"                          # not a trade: a buy that was still waiting is dropped, the signal changed
-GOLD_DAILY_GID = 0                             # daily GOLDBEES tab in the gold Google Sheet
 # weight of an index -> size of each scheme in it, best scheme first. A weight that is not listed is cut
 # into 20s and the rest: 40 -> 20 + 20, 10 -> 10, 35 -> 20 + 15, 65 -> 20 + 20 + 20 + 5.
 SPLIT = {50: (20, 20, 10), 30: (20, 10), 20: (20,)}
@@ -74,27 +63,6 @@ COLOURS = {"MF portfolio": "#f43f5e", INDEX_ONLY: "#3b82f6", "Nifty 500 TRI": "#
 
 # ---------------------------------------------------------------- prices
 
-@st.cache_data(ttl=3600, show_spinner=False, max_entries=10)
-def daily_gold(weekly: pd.Series) -> pd.Series:
-    """Daily gold price. If the daily tab cannot be read, the weekly price is used."""
-    try:
-        r = requests.get(f"https://docs.google.com/spreadsheets/d/{GOLD_SHEET_ID}/export",
-                         params={"format": "csv", "gid": GOLD_DAILY_GID}, timeout=30)
-        r.raise_for_status()
-        d = pd.read_csv(io.StringIO(r.content.decode("utf-8")), header=None, names=range(26), dtype=str)[[0, 1]]
-        s = pd.Series(pd.to_numeric(d[1].str.replace(",", "", regex=False), errors="coerce").to_numpy(),
-                      index=pd.to_datetime(d[0], format="mixed", errors="coerce").dt.normalize())
-        s = s[s.index.notna() & s.notna()]
-        s = s[~s.index.duplicated(keep="last")].sort_index()
-        both = pd.concat([weekly, s], axis=1, join="inner")
-        if len(both) < 0.9 * len(weekly) or ((both.iloc[:, 0] / both.iloc[:, 1] - 1).abs() > 0.01).any():
-            raise ValueError("daily and weekly gold prices do not agree")
-        return pd.concat([s[~s.index.isin(weekly.index)], weekly]).sort_index()
-    except Exception:                                            # noqa: BLE001
-        logging.exception("MF Portfolio: daily gold not available, weekly prices used")
-        return weekly
-
-
 class Prices:
     """Weekly value of anything that can be held. NAV = last one on or before the week's date."""
 
@@ -102,35 +70,7 @@ class Prices:
         self.dates = pd.DatetimeIndex(prices["Date"])
         self.gold = prices["Gold"].to_numpy(float)
         self.navs = {c: mf_zone.nav_series(c, mf_zone.data_stamp()) for c in CATEGORY.values()}
-        self.cache, self.daily = {}, {}
-        # every trading day, from the daily Nifty 100 TRI file
-        self.days = pd.DatetimeIndex(pd.read_csv(TRI_FILE.parent / INDEX_TRI["Nifty"], parse_dates=["Date"])["Date"]).unique().sort_values()
-
-    def buy_day(self, sold: pd.Timestamp) -> pd.Timestamp:
-        """The WAIT_DAYS-th trading day after a sale. Beyond the last known trading day: Monday to Friday is assumed."""
-        if WAIT_DAYS <= 0:
-            return sold
-        later = self.days[self.days > sold]
-        if len(later) >= WAIT_DAYS:
-            return later[WAIT_DAYS - 1]
-        return (later[-1] if len(later) else sold) + pd.offsets.BDay(WAIT_DAYS - len(later))
-
-    def on(self, index: str, scheme: str, day: pd.Timestamp) -> float:
-        """Price on any day, also between two weekly dates: the last one on or before it."""
-        i = self.dates.searchsorted(day)
-        if i < len(self.dates) and self.dates[i] == day:
-            return self.get(index, scheme)[i]
-        key = (index, scheme)
-        if key not in self.daily:
-            if index == "Gold":
-                s = daily_gold(pd.Series(self.gold, index=self.dates))
-            elif scheme == INDEX_FUND[index]:
-                s = pd.read_csv(TRI_FILE.parent / INDEX_TRI[index], parse_dates=["Date"]).set_index("Date")["TRI"]
-            else:
-                s = self.navs[CATEGORY[index]][scheme]
-            self.daily[key] = s.dropna().sort_index()
-        s = self.daily[key]
-        return float(s.iloc[s.index.searchsorted(day, side="right") - 1])
+        self.cache = {}
 
     def get(self, index: str, scheme: str) -> np.ndarray:
         key = (index, scheme)
@@ -192,26 +132,16 @@ def money_in(actions: pd.Series) -> pd.Series:
 
 def moves(trades: pd.DataFrame) -> pd.DataFrame:
     """Only the rows in which something was bought or sold."""
-    return trades[~trades["Action"].isin([KEEP, CANCEL])]
+    return trades[trades["Action"].ne(KEEP)]
 
 
-def resting_money(trades: pd.DataFrame, cost: float, days: pd.DatetimeIndex) -> pd.Series:
-    """Money that is sold but not bought again yet, on every day: everything that came in minus everything that went out."""
-    t = moves(trades)
-    first = t["Date"].iloc[0]
-    fee = np.where(t["Scheme"].eq(CASH), 0.0, cost)
-    flow = pd.Series(np.where(money_in(t["Action"]), -t["Amount"], t["Amount"] * (1 - fee) - t["Tax"].fillna(0.0)), index=t["Date"])
-    total = flow.groupby(level=0).sum().sort_index().cumsum() - flow[flow.index == first].sum()    # first day: all is invested
-    total = total.reindex(days, method="ffill").fillna(0.0)
-    return total.where(total > 0.005, 0.0)
-
-
-def replay(trades: pd.DataFrame, price: pd.Series, cost: float) -> pd.DataFrame:
+def replay(trades: pd.DataFrame, price: pd.Series, bar_price: np.ndarray, cost: float) -> pd.DataFrame:
     """Units, and the tax due if all is sold, of one holding on every day of price. trades = all trades of this
-    holding, each with its own price."""
+    holding, bar_price = Prices.get() of it."""
     cost = 0.0 if trades["Scheme"].iloc[0] == CASH else cost
     lots, states = tax.Lots(), {}
-    for day, p, amount, is_in in zip(trades["Date"], trades["_price"], trades["Amount"], money_in(trades["Action"])):
+    for day, bar, amount, is_in in zip(trades["Date"], trades["_bar"], trades["Amount"], money_in(trades["Action"])):
+        p = bar_price[bar]
         if is_in:
             lots.buy(day, amount * (1 - cost) / p, amount)
         else:
@@ -234,10 +164,9 @@ def daily_value(px: "Prices", trades: pd.DataFrame, eq: pd.Series, tri: dict, go
     out = pd.DataFrame(0.0, index=days, columns=["Before tax", "After tax"])
     for (index, scheme), t in moves(trades).groupby(["Index", "Scheme"]):
         s = daily_price(px, index, scheme, tri, gold).reindex(days, method="ffill").fillna(0.0)
-        r = replay(t, s, cost)
+        r = replay(t, s, px.get(index, scheme), cost)
         out["Before tax"] += r["Units"] * s
         out["After tax"] += r["Units"] * s - r["Tax if sold"]
-    out = out.add(resting_money(trades, cost, days), axis=0)
     if (out["After tax"].reindex(eq.index) / eq - 1).abs().max() > 1e-6:
         raise ValueError("daily and weekly portfolio values do not agree")
     return out
@@ -260,35 +189,26 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
     # lot["Wait"] is None, or {"For", "Slot", "Part", "Since", "Failed", "Why"}: the lot is an old scheme that is held
     # only until a scheme of the index "For" passes. Lots with the same "Slot" wait for the same new scheme.
 
-    # lot["Due"] is None, or the day on which the lot is bought: until then it is only money ("Money", no units).
-    # lot["Into"]: the holding that such a buy makes bigger.
-
     def price_of(lot, i):
         return px.get(lot["Index"], lot["Scheme"])[i]
 
     def value(lot, i):
-        return lot["Money"] if lot["Due"] is not None else lot["units"] * price_of(lot, i)
+        return lot["units"] * price_of(lot, i)
 
     def tax_due(lot, i):
         """Share of this lot in the tax of its scheme (a scheme can be in two lots when a part of it waits)."""
-        if lot["Due"] is not None:
-            return 0.0
         book = books[lot["Index"], lot["Scheme"]]
         return book.due(px.dates[i], price_of(lot, i)) * lot["units"] / book.units
 
     def gain(lot, i):
         """Return since the lot was bought."""
-        return 0.0 if lot["Due"] is not None else price_of(lot, i) / lot["Buy price"] - 1
+        return price_of(lot, i) / lot["Buy price"] - 1
 
-    def log(i, action, lot, part, amount, why, sale=(np.nan, np.nan, ""), day=None, price=None):
-        """day, price: only for a buy between two weekly dates."""
-        day, price = day or px.dates[i], price or price_of(lot, i)
-        trades.append({"Date": day, "Action": action, "Index": lot["Index"], "Scheme": lot["Scheme"],
+    def log(i, action, lot, part, amount, why, sale=(np.nan, np.nan, "")):
+        trades.append({"Date": px.dates[i], "Action": action, "Index": lot["Index"], "Scheme": lot["Scheme"],
                        "Part %": part, "Amount": amount, "Bought on": lot["Bought on"],
-                       "Return %": np.nan if action in ("BUY", CASH_IN, CASH_OUT, CANCEL) or lot["Due"] is not None
-                       else (price / lot["Buy price"] - 1) * 100,
-                       "Gain": sale[0], "Held for": sale[2], "Tax": sale[1], "Decided on": lot["Ordered"] if action == "BUY" else px.dates[i],
-                       "Reason": why, "_bar": i, "_price": price})
+                       "Return %": np.nan if action in ("BUY", CASH_IN, CASH_OUT) else gain(lot, i) * 100,
+                       "Gain": sale[0], "Held for": sale[2], "Tax": sale[1], "Reason": why, "_bar": i})
 
     def next_check(lot):
         """After this date the lot is due for a swap: MAX_YEARS after the buy, then CHECK_MONTHS later each time
@@ -300,35 +220,21 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
     def wait_for(i, index, part, why):
         return {"For": index, "Slot": object(), "Part": part, "Since": px.dates[i], "Failed": 0, "Why": why}
 
-    def ready(pieces, i):
-        """The day on which the money of these lots can be used: WAIT_DAYS after today's sale. Money that already
-        rests keeps its own day, and waiting cash can be used at once."""
-        days = [px.dates[i] if x["Scheme"] == CASH else x["Due"] if x["Due"] is not None else px.buy_day(px.dates[i]) for x in pieces]
-        return max(days, default=px.dates[i])
-
-    def buy(i, index, part, money, why, found, due):
-        """Buy on the day `due`. found = (scheme, reason). The scheme is None only if nothing passed and there is no
-        old scheme to hold."""
+    def buy(i, index, part, money, why, found):
+        """found = (scheme, reason). The scheme is None only if nothing passed and there is no old scheme to hold."""
         scheme, reason = found
         waits = scheme is None
         if waits:
             scheme, reason = CASH, f"{reason}, and there is no old scheme to hold, so the money waits as cash and is checked every month"
-            due = px.dates[i]
         price = px.get(index, scheme)[i]
         if not price > 0:
             raise ValueError(f"{scheme} has no price on {px.dates[i]:%d/%m/%Y}")
-        lot = {"Index": index, "Scheme": scheme, "Part": part, "Bought on": px.dates[i], "Ordered": px.dates[i],
-               "units": 0.0, "Money": money, "Due": due, "Into": None, "Buy price": price, "Why picked": reason,
-               "Text": "; ".join(x for x in (why, reason) if x), "Failed checks": 0,
-               "Wait": wait_for(i, index, part, reason) if waits else None}
+        lot = {"Index": index, "Scheme": scheme, "Part": part, "Bought on": px.dates[i],
+               "units": money * (1 - cost * (not waits)) / price, "Buy price": price, "Why picked": reason,
+               "Failed checks": 0, "Wait": wait_for(i, index, part, reason) if waits else None}
+        books.setdefault((index, scheme), tax.Lots()).buy(px.dates[i], lot["units"], money)
         lots.append(lot)
-        settle(i)
-
-    def buy_more(i, lot, part, money, why, due):
-        """Make a holding bigger on the day `due`."""
-        lots.append({**lot, "Part": part, "Ordered": px.dates[i], "Bought on": px.dates[i], "units": 0.0, "Money": money,
-                     "Due": due, "Into": lot, "Text": why, "Failed checks": 0})
-        settle(i)
+        log(i, CASH_IN if waits else "BUY", lot, part, money, "; ".join(x for x in (why, reason) if x))
 
     def grow(lot, part, units, price):
         """Add units to a lot; its buy price becomes the average."""
@@ -336,48 +242,25 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
         lot["units"] += units
         lot["Part"] += part
 
-    def target(lot):
-        """The holding that a waiting buy makes bigger, if it is still there."""
-        return next((x for x in lots if x is lot["Into"] and x["Due"] is None and not x["Wait"]), None)
-
-    def settle(i):
-        """Carry out every waiting buy whose day has come, on its own day and at the price of that day."""
-        for lot in sorted((x for x in lots if x["Due"] is not None and x["Due"] <= px.dates[i]), key=lambda x: x["Due"]):
-            day, money, is_cash = lot["Due"], lot["Money"], lot["Scheme"] == CASH
-            price = px.on(lot["Index"], lot["Scheme"], day)
-            units = money * (1 - (0.0 if is_cash else cost)) / price
-            why = lot["Text"]
-            if day > lot["Ordered"]:
-                why += f"; decided on {lot['Ordered']:%d/%m/%Y}, bought on {day:%d/%m/%Y}, trading day {WAIT_DAYS} after the sale"
-            into = None if lot["Wait"] else target(lot)
-            lot["Due"], lot["Money"] = None, 0.0
-            if into is not None:
-                lots[:] = [x for x in lots if x is not lot]
-                log(i, "BUY MORE", into, lot["Part"], money, why, day=day, price=price)
-                grow(into, lot["Part"], units, price)
-            else:
-                lot.update({"units": units, "Buy price": price, "Bought on": day, "Into": None})
-                log(i, CASH_IN if is_cash else "BUY", lot, lot["Part"], money, why, day=day, price=price)
-            books.setdefault((lot["Index"], lot["Scheme"]), tax.Lots()).buy(day, units, money)
+    def buy_more(i, lot, part, money, why):
+        log(i, "BUY MORE", lot, part, money, why)
+        units = money * (1 - cost) / price_of(lot, i)
+        books[lot["Index"], lot["Scheme"]].buy(px.dates[i], units, money)
+        grow(lot, part, units, price_of(lot, i))
 
     def sell(i, lot, part, why):
         """Sell some or all of the part of one lot; returns the money after cost and tax."""
         whole = part >= lot["Part"]
         share = 1.0 if whole else part / lot["Part"]
-        amount, is_cash, resting = value(lot, i) * share, lot["Scheme"] == CASH, lot["Due"] is not None
-        fee = 0.0 if is_cash or resting else cost
-        if resting:                                             # not bought yet: only the plan is dropped
-            sale = (0.0, 0.0, "")
-            log(i, CANCEL, lot, part, amount, why)
-        else:
-            sale = books[lot["Index"], lot["Scheme"]].sell(px.dates[i], lot["units"] * share, price_of(lot, i) * (1 - fee))
-            log(i, CASH_OUT if is_cash else "SELL" if whole else "SELL PART", lot, part, amount, why,
-                (np.nan, np.nan, "") if is_cash else sale)
+        amount, is_cash = value(lot, i) * share, lot["Scheme"] == CASH
+        fee = 0.0 if is_cash else cost
+        sale = books[lot["Index"], lot["Scheme"]].sell(px.dates[i], lot["units"] * share, price_of(lot, i) * (1 - fee))
+        log(i, CASH_OUT if is_cash else "SELL" if whole else "SELL PART", lot, part, amount, why,
+            (np.nan, np.nan, "") if is_cash else sale)
         if whole:
             lots[:] = [x for x in lots if x is not lot]
         else:
             lot["units"] *= 1 - share
-            lot["Money"] *= 1 - share
             lot["Part"] -= part
         return amount * (1 - fee) - sale[1]
 
@@ -390,11 +273,8 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
         # parts that still wait for a scheme of this index are let go first; the part is looked at again if it is still needed
         out = [{"lot": x, "part": x["Part"], "why": f"{move}, was held only until a {index} scheme passed"}
                for x in lots if x["Wait"] and x["Wait"]["For"] == index]
-        # so is a waiting buy that would only make a holding bigger
-        extra = [x for x in lots if x["Index"] == index and not x["Wait"] and x["Due"] is not None and target(x) is not None]
-        out += [{"lot": x, "part": x["Part"], "why": f"{move}, before the waiting buy was made"} for x in extra]
         # first in this list = first to be sold
-        queue = sorted((x for x in lots if x["Index"] == index and not x["Wait"] and not any(x is y for y in extra)),
+        queue = sorted((x for x in lots if x["Index"] == index and not x["Wait"]),
                        key=lambda x: (gain(x, i),) if by_return else (x["Bought on"], gain(x, i)))
         stay = []
         for lot in reversed(queue):                             # the last to be sold keeps its place first
@@ -431,9 +311,8 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
             out[:] = [x for x in out if x is not piece]
         if part >= lot["Part"]:
             return lot
-        own = {**lot, "Part": part, "units": lot["units"] * part / lot["Part"], "Money": lot["Money"] * part / lot["Part"]}
+        own = {**lot, "Part": part, "units": lot["units"] * part / lot["Part"]}
         lot["units"] -= own["units"]
-        lot["Money"] -= own["Money"]
         lot["Part"] -= part
         lots.append(own)
         return own
@@ -441,8 +320,7 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
     def back_home(i, out, index, lot, part, why):
         """The index needs a part again, and a scheme of it was held only until another index had one: use it, no trade.
         Returns (lot of the index or None, part that is still missing)."""
-        for piece in [x for x in out if x["lot"]["Wait"] and x["lot"]["Index"] == index and x["lot"]["Scheme"] != CASH
-                      and x["lot"]["Due"] is None]:
+        for piece in [x for x in out if x["lot"]["Wait"] and x["lot"]["Index"] == index and x["lot"]["Scheme"] != CASH]:
             if part <= 0 or (index != "Gold" and (lot is not None or piece["part"] != part)):
                 continue
             size = min(part, piece["part"])
@@ -451,8 +329,6 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
             part -= size
             if lot is None:
                 own["Wait"], lot = None, own
-            elif lot["Due"] is not None:                        # gold that is still waiting to be bought joins this later
-                own["Wait"], lot["Into"], lot = None, own, own
             else:                                               # gold is always one holding
                 lots[:] = [x for x in lots if x is not own]
                 grow(lot, size, own["units"], own["Buy price"])
@@ -463,7 +339,7 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
         wait = wait_for(i, index, part, why)
         while part > 0 and out:
             # first what already waits for this index, then a holding of the same size, then the best return
-            piece = min(out, key=lambda x: (x["lot"]["Scheme"] == CASH, x["lot"]["Due"] is not None, not (x["lot"]["Wait"] and x["lot"]["Wait"]["For"] == index),
+            piece = min(out, key=lambda x: (x["lot"]["Scheme"] == CASH, not (x["lot"]["Wait"] and x["lot"]["Wait"]["For"] == index),
                                             x["part"] != part, x["part"] < part, -gain(x["lot"], i)))
             size = min(part, piece["part"])
             own = take(out, piece, size)
@@ -474,7 +350,6 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
         return part
 
     for i in range(first, len(px.dates)):
-        settle(i)
         if i in targets:
             new = targets[i]
             start = not lots
@@ -504,26 +379,25 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
                 if part > 0:                                    # the very first buy: no old scheme to hold
                     todo.append((n, None, part, text, found))
             cash = float(initial) if start else 0.0
-            due = ready([x["lot"] for x in out], i)
             for x in out:                                       # sell first
                 cash += sell(i, x["lot"], x["part"], x["why"])
             points = sum(part for _, _, part, _, _ in todo)
-            for n, lot, part, text, found in todo:              # then buy, WAIT_DAYS later
+            for n, lot, part, text, found in todo:              # then buy
                 if lot is None:
-                    buy(i, n, part, cash * part / points, text, found, due)
+                    buy(i, n, part, cash * part / points, text, found)
                 else:
-                    buy_more(i, lot, part, cash * part / points, text, due)
+                    buy_more(i, lot, part, cash * part / points, text)
             weight = dict(new)
         for n in INDICES if split else ():
-            swaps = [[x] for x in lots if x["Index"] == n and n != "Gold" and not x["Wait"] and x["Due"] is None and px.dates[i] > next_check(x)]
+            due = [[x] for x in lots if x["Index"] == n and n != "Gold" and not x["Wait"] and px.dates[i] > next_check(x)]
             slots = {}
             for x in lots:
                 if x["Wait"] and x["Wait"]["For"] == n and px.dates[i] > next_check(x):
                     slots.setdefault(id(x["Wait"]["Slot"]), []).append(x)
-            swaps += slots.values()
-            swaps.sort(key=lambda g: -sum(x["Part"] for x in g))  # the best new scheme gets the biggest part
+            due += slots.values()
+            due.sort(key=lambda g: -sum(x["Part"] for x in g))  # the best new scheme gets the biggest part
             taken = {x["Scheme"] for x in lots if x["Index"] == n}      # also those swapped out today
-            for group in swaps:
+            for group in due:
                 x, part = group[0], sum(x["Part"] for x in group)
                 found = pick(n, px.dates[i], taken)             # look first, sell only if there is a new scheme
                 if found[0] is None:                            # hold it, look again next month
@@ -533,27 +407,25 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
                         x["Failed checks"] += 1
                     continue
                 taken.add(found[0])
-                due = ready(group, i)
                 if x["Wait"]:
                     checks = x["Wait"]["Failed"] + 1
                     names = " + ".join(y["Scheme"] for y in group)
                     money = sum(sell(i, y, y["Part"], f"Was held until a {n} scheme passed; {found[0]} passed at monthly check {checks}")
                                 for y in group)
-                    buy(i, n, part, money, f"Replaces {names}, which was held until a {n} scheme passed", found, due)
+                    buy(i, n, part, money, f"Replaces {names}, which was held until a {n} scheme passed", found)
                     continue
                 late = f" (no new scheme passed in {x['Failed checks']} earlier monthly checks)" if x["Failed checks"] else ""
                 money = sell(i, x, part, f"Held more than {MAX_YEARS} year, swapped for {found[0]}{late}")
-                buy(i, n, part, money, f"Replaces {x['Scheme']}, held more than {MAX_YEARS} year", found, due)
+                buy(i, n, part, money, f"Replaces {x['Scheme']}, held more than {MAX_YEARS} year", found)
         equity.append(sum(value(x, i) - tax_due(x, i) for x in lots))
 
     eq = pd.Series(equity, index=px.dates[first:])
-    held = pd.DataFrame([{"Index": x["Index"], "Scheme": x["Scheme"] if x["Due"] is None else f"Waiting to buy {x['Scheme']}",
-                          "Part %": x["Part"], "Bought on": x["Bought on"] if x["Due"] is None else pd.NaT,
-                          "Replace after": next_check(x) if x["Wait"] or (x["Index"] != "Gold" and x["Due"] is None) else pd.NaT,
+    held = pd.DataFrame([{"Index": x["Index"], "Scheme": x["Scheme"], "Part %": x["Part"], "Bought on": x["Bought on"],
+                          "Replace after": next_check(x) if x["Wait"] or x["Index"] != "Gold" else pd.NaT,
                           "Waiting for": x["Wait"]["For"] if x["Wait"] else "",
                           "Value": value(x, len(px.dates) - 1), "Tax if sold": tax_due(x, len(px.dates) - 1),
-                          "Return %": gain(x, len(px.dates) - 1) * 100,
-                          "Why picked": ("" if x["Due"] is None else f"Will be bought on {x['Due']:%d/%m/%Y}. ") + x["Why picked"]} for x in lots])
+                          "Return %": (px.get(x["Index"], x["Scheme"])[-1] / x["Buy price"] - 1) * 100,
+                          "Why picked": x["Why picked"]} for x in lots])
     held.insert(6, "Weight %", held["Value"] / held["Value"].sum() * 100)
     held["_order"] = held["Index"].map(INDICES.index)
     held = held.sort_values(["_order", "Part %", "Bought on"], ascending=[True, False, True]).drop(columns="_order").reset_index(drop=True)
@@ -563,7 +435,7 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
 def to_excel(held, trades, today: dict, yearly, stats) -> bytes:
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="xlsxwriter", datetime_format="dd-mmm-yyyy") as xw:
-        sheets = {"Holdings now": held, "All trades": trades.drop(columns=["_bar", "_price"]),
+        sheets = {"Holdings now": held, "All trades": trades.drop(columns="_bar"),
                   "Results": stats.rename_axis("Portfolio").reset_index(), "Yearly returns %": yearly.reset_index()}
         sheets.update({f"{c} ranking": t for c, t in today.items()})
         fmt = xw.book.add_format({"num_format": "#,##0.00"})
@@ -721,9 +593,9 @@ def render(oldest_first: bool = True) -> None:
                  column_config={c: num(format="%.1f%%") for c in yearly.columns})
 
     st.subheader(f"Every trade ({len(trades)})")
-    log = trades.drop(columns=["_bar", "_price"])
+    log = trades.drop(columns="_bar")
     st.dataframe(log if oldest_first else log.iloc[::-1], hide_index=True, use_container_width=True, height=420,
-                 column_config={"Date": day(format="DD/MM/YYYY"), "Bought on": day(format="DD/MM/YYYY"), "Decided on": day(format="DD/MM/YYYY"),
+                 column_config={"Date": day(format="DD/MM/YYYY"), "Bought on": day(format="DD/MM/YYYY"),
                                 "Amount": num("Amount (₹)", format="%.0f"), "Return %": num(format="%.1f%%"),
                                 "Gain": num("Gain (₹)", format="%.0f"), "Tax": num("Tax (₹)", format="%.0f")})
     st.download_button("⬇️ Download everything (Excel)", to_excel(held, trades, ranking, yearly, stats),
@@ -739,7 +611,6 @@ def render(oldest_first: bool = True) -> None:
             "- **Only funds that exist today are in the data.** Closed or merged funds are missing.\n"
             f"- **Too few schemes with an edge above {mf_zone.MIN_EDGE:g}?** Then an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. One scheme never fills two parts; if a part is still left over, the old scheme is not sold: it is held until a new scheme passes (checked every month). Only on the very first buy, with no old scheme to hold, the money waits as cash. The index is never bought.\n"
             f"- **Held more than {MAX_YEARS} year?** The scheme is swapped for a new one that passes the same limits. If none passes, it is kept and checked again every month.\n"
-            f"- **{WAIT_DAYS} trading days between a sale and the buy.** The money of every sale rests and earns nothing until then. The new scheme is chosen on the day of the sale. The index-only line waits too.\n"
             "- **A high edge can rest on very few months.** A zone that never lost scores 5 even with one month in it.\n"
             f"- **{tax.TEXT}.** Oldest units are sold first. Losses do not lower the tax on other gains, and the yearly "
             "tax-free amount, cess and surcharge are not counted. The same rates are used for every year, also the past.\n"

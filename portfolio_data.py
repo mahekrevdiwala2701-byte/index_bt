@@ -1,18 +1,24 @@
 """The results shown by app1.py and app.py. Both pages read this one file, so their numbers are always the same.
 
+The portfolio value is the one of the MF Backend tab: it is taken from mf_backend.compute(), not worked out again.
+
 All portfolio rules come from the backend (mf_portfolio.py, mf_zone.py, dashboard.py). Change a setting here and
 both pages change.
 """
+import time
 from datetime import date
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
+import mf_backend
 import mf_portfolio as mfp
 import mf_zone
 import tax
 from common import CHANNEL_WIDTH, WEEKS_1Y, make_signal
+from dashboard import WEIGHT_SCHEMES
 from portfolio import TRI_FILE, WEEKS_PER_YEAR, build_targets, load_tri, metrics, rebalance_bars, tri_curve
 
 # ---------------------------------------------------------------- settings (not shown to the client)
@@ -35,10 +41,63 @@ MULTIPLE = 2.0              # 2 = double
 MIN_DOUBLED = 0.95          # below this share of start dates doubled, a figure is not final
 OURS = "Our portfolio"      # the INDEX line: the indices and gold, held by the signals
 DOUBLE_LINES = [OURS, *TRI_LINES, "Gold"]
+MIN_DAYS = 365              # yearly figures mean little on a shorter period
+SCHEMES = {name.split(" (")[0]: w for name, w in WEIGHT_SCHEMES.items()}     # the first one is the default
+ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
+
+
+# ---------------------------------------------------------------- the dates and weights, the same on both pages
+
+def last_day() -> date:
+    """The last day on which both the index prices and the fund data are known."""
+    return min(inputs()[0]["Date"].iloc[-1].date(), mf_zone.last_ir_day())
+
+
+def choice() -> tuple:
+    """(start, end, weights name) that both pages calculate. Without a choice: full history, default weights."""
+    last = last_day()
+    start, end, scheme = st.session_state.get("choice") or (mfp.HISTORY_START, None, next(iter(SCHEMES)))
+    return start, min(end or last, last), scheme
+
+
+def choose(start: date, end: date, scheme: str) -> None:
+    """Remember the choice for both pages. The latest day is kept as None, so it moves on when new data comes."""
+    st.session_state["choice"] = (start, None if end >= last_day() else end, scheme)
+
+
+def result() -> dict:
+    """The result of the current choice. Both pages take their numbers from here."""
+    start, end, scheme = choice()
+    return calculate(start, end, SCHEMES[scheme], mf_zone.data_stamp())
+
+
+def show_error(text: str, error: Exception) -> None:
+    """The message for the client. On this computer (localhost) the real error is shown too."""
+    st.error(text)
+    if urlsplit(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1"):
+        st.code(f"{type(error).__name__}: {error}", wrap_lines=True)
+
+
+def fund_name(name: str) -> str:
+    """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
+    if name == mfp.GOLD:
+        return "Gold ETF (GOLDBEES)"
+    name = name.split(" (")[0]
+    if name.isupper():
+        keep = {"SBI", "BNP", "OF", "HDFC", "UTI", "ITI", "DSP", "LIC", "MF", "TRUSTMF"}
+        name = " ".join(w if w in keep else w.capitalize() for w in name.split()).replace(" OF ", " of ")
+    return name
+
+
+def holdings(held: pd.DataFrame) -> pd.DataFrame:
+    """Share of every fund held now: Type, Fund, Share. Nothing about why or when it was bought."""
+    h = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name), "Share": held["Weight %"] / 100})
+    return h.groupby(["Type", "Fund"], as_index=False)["Share"].sum()
 
 
 # ---------------------------------------------------------------- calculation
 
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=2)
 def signals_known_then(data: dict) -> dict:
     """The backend's signals, but each week's channel is fitted only on the weeks up to it."""
     out = {}
@@ -59,10 +118,10 @@ def signals_known_then(data: dict) -> dict:
     return out
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def inputs() -> tuple:
-    prices, data, _ = mfp.index_inputs()
-    return prices, signals_known_then(data) if ONLY_KNOWN_DATA else data
+    """(weekly prices, signals, load number): the same ones as in the MF Backend tab."""
+    prices, data, load_no = mfp.index_inputs()
+    return prices, signals_known_then(data) if ONLY_KNOWN_DATA else data, load_no
 
 
 def ratios(curves: dict) -> dict:
@@ -125,7 +184,7 @@ def doubling_by_year(lines: dict) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False, max_entries=50, ttl=3600)
 def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
-    prices, data = inputs()
+    prices, data, load_no = inputs()
     prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
     bars = rebalance_bars(prices["Date"], pd.Timestamp(start), 0)
     targets, _ = build_targets(data, prices, bars, LAG, only_on_change=True, rank_w=rank_w)
@@ -134,6 +193,16 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     basis = mf_zone.KNOWN if ONLY_KNOWN_DATA else mf_zone.WHOLE
     px = mfp.Prices(prices)
     eq, trades, held = mfp.run(px, targets, mfp.zone_picker(basis, (start, end)), COST, AMOUNT)
+    if ONLY_KNOWN_DATA:                                 # the MF Backend tab has no signals of this kind
+        tri_days = {n: daily_tri(n) for n in mfp.INDEX_TRI}
+        gold = mf_backend.daily_gold(prices.set_index("Date")["Gold"].astype(float))
+        daily = mfp.daily_value(px, trades, eq, tri_days, gold, COST)["After tax"]
+    else:
+        backend = mf_backend.compute(start, end, AMOUNT, rank_w, COST, LAG, basis, load_no, stamp)
+        daily = backend["daily"].set_index("Date")["Portfolio value"]
+        if len(backend["trades"]) != len(trades) or (daily.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
+            raise ValueError("the result is not the same as in the MF Backend tab")
+        eq = daily.reindex(eq.index)
     index_eq = mfp.run(px, targets, mfp.index_picker, COST, AMOUNT, split=False)[0]
     tri, error = load_tri()
     bench = None if tri is None else tri_curve(prices, tri, min(targets), COST, AMOUNT)
@@ -149,5 +218,6 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     first, last = eq.index[0], eq.index[-1]
     double = {OURS: index_eq, **{n: daily_tri(i).loc[first:last] for n, i in TRI_LINES.items()},
               "Gold": prices.set_index("Date")["Gold"].astype(float).loc[first:last]}
-    return {"curves": curves, "gross": gross, "held": held, "trades": trades,
+    # "made" is different for every new calculation: app.py uses it to know when its page must be rebuilt
+    return {"made": time.time(), "prices": prices, "daily": daily, "curves": curves, "gross": gross, "held": held, "trades": trades,
             "ratios": ratios(curves), "doubling": doubling_by_year(double)}

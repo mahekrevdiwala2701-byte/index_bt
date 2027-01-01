@@ -8,7 +8,8 @@ bottom. If admin_password is set in the Streamlit secrets, that password is alwa
 the internal tabs open only on this computer (localhost), never online. The "App 1" button opens app1.py after
 the same check, because app1.py also shows the trades and their reasons. All portfolio rules come from the
 existing backend (mf_portfolio.py, mf_zone.py, dashboard.py), and the results from portfolio_data.py, which
-app1.py uses too: both pages show the same numbers.
+app1.py uses too: both pages show the same numbers. The dates and weights chosen in app1.py are used here as well;
+without a choice both pages show the full history with the default weights.
 """
 import hmac
 import io
@@ -20,7 +21,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pandas as pd
-import requests
 import streamlit as st
 
 if st.session_state.get("open_admin"):              # set only by admin_gate() below
@@ -33,27 +33,20 @@ if st.session_state.get("open_app1"):               # set only by admin_gate() b
 st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout="wide",
                    initial_sidebar_state="collapsed")
 
-import mf_portfolio as mfp  # noqa: E402
-import mf_zone  # noqa: E402
+import mf_backend  # noqa: E402
 import tax  # noqa: E402
 import portfolio_data as pdata  # noqa: E402
-from common import GOLD_SHEET_ID  # noqa: E402
-from dashboard import WEIGHT_SCHEMES  # noqa: E402
-from portfolio import TRI_FILE, yearly_returns  # noqa: E402
+from portfolio import TRI_FILE, drawdown, yearly_returns  # noqa: E402
 from portfolio_data import COST, MIN_DOUBLED, ONLY_KNOWN_DATA  # noqa: E402  (change them there)
 
 # ---------------------------------------------------------------- settings (not shown to the client)
 
-START = mfp.HISTORY_START
-SCHEME = next(iter(WEIGHT_SCHEMES))     # the default weights of the backend
-GOLD_DAILY_GID = 0          # daily GOLDBEES tab in the gold Google Sheet
 STORMS = 6                  # how many market falls to show
 
 OURS, BENCH = "Our portfolio", "Nifty 500"
 TRI_LINES = {"Nifty 100": "nifty100_tri.csv", "Midcap 100": "midcap100_tri.csv", "Smallcap 100": "smallcap100_tri.csv"}
 # line on this page -> its name in portfolio_data.py
 SAME = {OURS: pdata.FUND, BENCH: pdata.BENCH, **{n: f"{n} TRI" for n in TRI_LINES}}
-ASSET = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap", "Gold": "Gold"}
 
 
 # ---------------------------------------------------------------- calculation
@@ -63,51 +56,17 @@ def read_tri(file: str) -> pd.Series:
     return d.set_index("Date")["TRI"].astype(float).sort_index()
 
 
-def daily_gold(weekly: pd.Series) -> pd.Series:
-    """Daily gold price. If the daily tab cannot be read, the weekly price is used."""
-    try:
-        r = requests.get(f"https://docs.google.com/spreadsheets/d/{GOLD_SHEET_ID}/export",
-                         params={"format": "csv", "gid": GOLD_DAILY_GID}, timeout=30)
-        r.raise_for_status()
-        d = pd.read_csv(io.StringIO(r.content.decode("utf-8")), header=None, names=range(26), dtype=str)[[0, 1]]
-        day = pd.to_datetime(d[0], format="mixed", errors="coerce").dt.normalize()
-        price = pd.to_numeric(d[1].str.replace(",", "", regex=False), errors="coerce")
-        s = pd.Series(price.to_numpy(), index=day)
-        s = s[s.index.notna() & s.notna()]
-        s = s[~s.index.duplicated(keep="last")].sort_index()
-        both = pd.concat([weekly, s], axis=1, join="inner")
-        if len(both) < 0.9 * len(weekly) or ((both.iloc[:, 0] / both.iloc[:, 1] - 1).abs() > 0.01).any():
-            raise ValueError("daily and weekly gold prices do not agree")
-        return pd.concat([s[~s.index.isin(weekly.index)], weekly]).sort_index()
-    except Exception:                                            # noqa: BLE001
-        logging.exception("client dashboard: daily gold not available, weekly prices used")
-        return weekly
-
-
-def fund_name(name: str) -> str:
-    """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
-    if name == mfp.GOLD:
-        return "Gold ETF (GOLDBEES)"
-    name = name.split(" (")[0]
-    if name.isupper():
-        keep = {"SBI", "BNP", "OF", "HDFC", "UTI", "ITI", "DSP", "LIC", "MF", "TRUSTMF"}
-        name = " ".join(w if w in keep else w.capitalize() for w in name.split()).replace(" OF ", " of ")
-    return name
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def calculate(stamp: tuple) -> dict:
-    """{"nav": one column per line, every trading day, first day = 100; "week": app1.py's own weekly values;
+@st.cache_data(show_spinner=False, max_entries=10)
+def calculate(made: float, _res: dict) -> dict:
+    """The daily values behind this page, from the result of portfolio_data.py (made = when it was calculated).
+    {"nav": one column per line, every trading day, 100 = the money invested; "week": app1.py's own weekly values;
     "held": funds held at the end; "stats" and "doubling": app1.py's figures}"""
-    prices, _ = pdata.inputs()
-    end = min(prices["Date"].iloc[-1].date(), mf_zone.last_ir_day())
-    res = pdata.calculate(START, end, WEIGHT_SCHEMES[SCHEME], stamp)
+    res, prices = _res, _res["prices"]
     week = pd.DataFrame({n: res["curves"][name] for n, name in SAME.items()})
-    prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
+    prices = prices[prices["Date"] <= week.index[-1]].reset_index(drop=True)
     tri = {n: read_tri(f) for n, f in TRI_LINES.items()} | {BENCH: read_tri(TRI_FILE.name)}
-    gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
-    by_index = dict(zip(("Nifty", "Midcap", "Smallcap"), (tri[n] for n in TRI_LINES)))
-    nav = mfp.daily_value(mfp.Prices(prices), res["trades"], week[OURS], by_index, gold, COST)[["After tax"]].set_axis([OURS], axis=1)
+    gold = mf_backend.daily_gold(prices.set_index("Date")["Gold"].astype(float))
+    nav = res["daily"].to_frame(OURS)                           # the daily value of the MF Backend tab
     gross = pd.DataFrame(index=nav.index)                       # the lines that never sell, before tax
     for n in (BENCH, *TRI_LINES):
         # the days between two weekly values come from the TRI file, on the same scale as the weekly values
@@ -120,12 +79,9 @@ def calculate(stamp: tuple) -> dict:
     nav["Gold"] = tax.after_tax(gross["Gold"], gross["Gold"].iloc[0])
     if nav.isna().any().any():
         raise ValueError("a line has missing prices")
-    nav, gross = nav / nav.iloc[0] * 100, gross / gross.iloc[0] * 100
-    held = res["held"]
-    held = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name),
-                         "Share": held["Weight %"] / 100})
-    held = held.groupby(["Type", "Fund"], as_index=False)["Share"].sum()      # nothing about why or when is kept
-    return {"nav": nav, "gross": gross, "week": week, "held": held, "stats": res["ratios"], "doubling": res["doubling"]}
+    nav["Gold"] *= pdata.AMOUNT / gross["Gold"].iloc[0]
+    nav, gross = nav / pdata.AMOUNT * 100, gross / gross.iloc[0] * 100
+    return {"nav": nav, "gross": gross, "week": week, "held": pdata.holdings(res["held"]), "stats": res["ratios"], "doubling": res["doubling"]}
 
 
 def growth(nav: pd.DataFrame, gross: pd.DataFrame, a, days) -> pd.DataFrame:
@@ -135,14 +91,6 @@ def growth(nav: pd.DataFrame, gross: pd.DataFrame, a, days) -> pd.DataFrame:
     for n in out.columns.intersection(gross.columns):
         out[n] = tax.multiple((gross.loc[days, n] / gross.at[a, n]).to_numpy(), a, days)
     return out
-
-
-def years_between(a, b) -> float:
-    return (b - a).days / 365.25
-
-
-def cagr(s: pd.Series) -> float:
-    return (s.iloc[-1] / s.iloc[0]) ** (1 / years_between(s.index[0], s.index[-1])) - 1
 
 
 def fall(s: pd.Series) -> pd.Series:
@@ -158,7 +106,6 @@ def trailing(nav: pd.DataFrame, gross: pd.DataFrame) -> pd.DataFrame:
         if since >= nav.index[0]:
             a = nav.loc[:since].index[-1]
             rows[name] = growth(nav, gross, a, nav.index[-1:]).iloc[0] ** (1 / max(1, months / 12)) - 1
-    rows["Since start"] = nav.apply(cagr)
     return pd.DataFrame(rows).T
 
 
@@ -180,7 +127,7 @@ def rolling(nav: pd.DataFrame, gross: pd.DataFrame, years: int) -> pd.DataFrame:
 
 def quarters(s: pd.Series) -> list:
     """[(quarter start, first trading day on or after it)]"""
-    q = pd.date_range(pd.Timestamp(START), s.index[-1], freq="QS")
+    q = pd.date_range(s.index[0].to_period("Q").start_time, s.index[-1], freq="QS")
     return [(d, s.index[s.index.searchsorted(d)]) for d in q]
 
 
@@ -260,6 +207,8 @@ def page_data(res: dict) -> dict:
     d = res["doubling"].assign(Line=lambda x: x["Line"].str.removesuffix(" TRI"))
     years, share = (d.pivot(index="Year", columns="Line", values=c)[names] for c in ("Years", "Share"))
     full = years[(share == 1).all(axis=1)]
+    to_date = trailing(two, gross)
+    to_date.loc["Since start"] = [stats[SAME[n]]["CAGR %"] / 100 for n in two]
     rolls = {n: rolling(two, gross, n)[OURS] for n in (1, 3, 5, 7, 10)}
     return {
         "days": [day_number(d) for d in nav.index], "nav": {n: nav[n].round(4).tolist() for n in nav},
@@ -267,14 +216,14 @@ def page_data(res: dict) -> dict:
         "held": held[["Type", "Fund", "Share"]].values.tolist(),
         "cagr": [stats[SAME[n]]["CAGR %"] / 100 for n in two],
         "worst": [stats[SAME[n]]["Max drawdown %"] / 100 for n in two],
-        "falls": {"days": [day_number(x) for x in week.index], **{n: fall(week[n]).round(6).tolist() for n in two}},
+        "falls": {"days": [day_number(x) for x in week.index], **{n: (drawdown(week[n], pdata.AMOUNT) / 100).round(6).tolist() for n in two}},
         "stats": [[n, m["Final value"], *(m[k] / 100 if k in m else None for k in
                    ("CAGR %", "Total return %", "Volatility %", "Max drawdown %", "Alpha %")),
                    *(m.get(k) for k in ("Beta", "Sharpe", "Sortino", "Calmar", "Information ratio"))] for n, m in stats.items()],
         "capture": {"n": int((months[BENCH] < 0).sum()), "down": fell.tolist()},
         "years": [[int(y), *r] for y, r in zip(yearly.index, yearly.values.tolist())],
         "months": [[p.year, p.month, v] for p, v in months[OURS].items()],
-        "trailing": [[n, *r] for n, r in zip(trailing(two, gross).index, trailing(two, gross).values.tolist())],
+        "trailing": [[n, *r] for n, r in zip(to_date.index, to_date.values.tolist())],
         "rolling": [[n, r.min(), r.mean(), r.max(), (r > 0).mean()] for n, r in rolls.items() if len(r) >= 250],
         "storms": storms(nav),
         "doubling": {"names": names, "avg": full.mean().to_dict() if len(full) else None,
@@ -286,9 +235,18 @@ def page_data(res: dict) -> dict:
                                                 "An investor at the time could not have achieved them."}
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def page_html(stamp: tuple) -> str:
-    data = json.dumps(page_data(calculate(stamp)), ensure_ascii=False, allow_nan=False, default=float)
+def no_nan(x):
+    """Figures that do not exist in a short period (no month fell, for example) are sent as empty."""
+    if isinstance(x, dict):
+        return {k: no_nan(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [no_nan(v) for v in x]
+    return None if isinstance(x, float) and pd.isna(x) else x
+
+
+@st.cache_data(show_spinner=False, max_entries=10)
+def page_html(made: float, _res: dict) -> str:
+    data = json.dumps(no_nan(page_data(calculate(made, _res))), ensure_ascii=False, allow_nan=False, default=float)
     return PAGE.replace("__DATA__", data.replace("</", "<\\/"))
 
 
@@ -369,10 +327,11 @@ def main() -> None:
     st.html(STYLE)
     try:
         with st.spinner("Loading the latest results..."):
-            html = page_html(mf_zone.data_stamp())
-    except Exception:                                            # noqa: BLE001
+            res = pdata.result()
+            html = page_html(res["made"], res)
+    except Exception as e:                                       # noqa: BLE001
         logging.exception("client dashboard: could not be calculated")
-        st.error("The latest data could not be loaded. Please try again in a few minutes.")
+        pdata.show_error("The latest data could not be loaded. Please try again in a few minutes.", e)
         html = None
     if html:
         if hasattr(st, "iframe"):
@@ -384,7 +343,7 @@ def main() -> None:
         left, middle, right = st.columns([4, 1, 1])
         if html:
             with left:
-                excel_button()
+                excel_button(res)
         # not shown when app1.py itself opened this page: that has its own "Back to app1" button
         if not st.session_state.get("open_client") and middle.button("App 1", width="stretch"):
             st.session_state["ask_app1"] = True
@@ -395,12 +354,13 @@ def main() -> None:
 
 
 @st.fragment
-def excel_button() -> None:
-    if "excel" in st.session_state:
-        st.download_button("Download the Excel file", st.session_state["excel"], "portfolio_daily_by_quarter.xlsx")
+def excel_button(res: dict) -> None:
+    made, file = st.session_state.get("excel_file", (None, None))
+    if made == res["made"]:                                     # a file of other dates or weights is not offered
+        st.download_button("Download the Excel file", file, "portfolio_daily_by_quarter.xlsx")
     elif st.button("Prepare Excel: every quarter's investment, day by day"):
         with st.spinner("Preparing the file..."):
-            st.session_state["excel"] = quarterly_excel(calculate(mf_zone.data_stamp())["nav"][OURS], 100_000)
+            st.session_state["excel_file"] = (res["made"], quarterly_excel(calculate(res["made"], res)["nav"][OURS], pdata.AMOUNT))
         st.rerun(scope="fragment")
 
 
@@ -494,19 +454,19 @@ const mix=()=>{const m={};D.held.forEach(h=>m[h[0]]=(m[h[0]]||0)+h[2]);return Ob
 
 let range=null;
 function overview(){
- const last=T[N-1],i0=range?Math.max(0,at(addM(last,-range)+1)-1):0,k=T.slice(i0),s=n=>{const b=V[n][i0];return V[n].slice(i0).map(v=>v/b*1e5)},a=s(OURS),b=s(MKT),end=a[a.length-1],flags=[];
+ const last=T[N-1],i0=range?Math.max(0,at(addM(last,-range)+1)-1):0,k=T.slice(i0),s=n=>{const b=i0?V[n][i0]:100;return V[n].slice(i0).map(v=>v/b*1e5)},a=s(OURS),b=s(MKT),end=a[a.length-1],flags=[];
  for(const m of [2,5,10,20]){const j=a.findIndex(v=>v>=m*1e5);if(j>0)flags.push({d:k[j],v:a[j],t:`${m} times, ${mon(k[j])}`,left:(k[j]-k[0])/(last-k[0])>.18})}
  const y=D.years,won=y.filter(r=>r[1]>r[2]).length;
  view.innerHTML=`<div class="top"><div><h1>₹1,00,000 became ${inr(end)}</h1><p class="sub">Back-tested. Invested on ${fd(k[0])}, valued on ${fd(last)}. The same money in Nifty 500: ${inr(b[b.length-1])}.</p></div><div class="seg" role="group" aria-label="Period">${[["1Y",12],["3Y",36],["5Y",60],["10Y",120],["All",""]].map(([t,m])=>`<button data-m="${m}" aria-pressed="${(range||"")==m}">${t}</button>`).join("")}</div></div>
  <div class="panel">${key([OURS,MKT])}<div class="chart" id="hero"></div><p class="sub" style="font-size:14px;margin-top:6px">Darker bands are the ${D.storms.length} biggest market falls, from high to low. Open Market storms to see each one.</p></div>
- <div class="grid g4"><div class="panel"><h2>Return per year</h2><p class="sub">Since January 2010</p>${pair(D.cagr[0],D.cagr[1],x=>pc(x))}</div>
+ <div class="grid g4"><div class="panel"><h2>Return per year</h2><p class="sub">Since ${mon(T[0])}</p>${pair(D.cagr[0],D.cagr[1],x=>pc(x))}</div>
  <div class="panel"><h2>In months the market fell</h2><p class="sub">Average fall in those ${D.capture.n} months</p>${pair(D.capture.down[0],D.capture.down[1],x=>pc(x))}</div>
  <div class="panel"><h2>Ahead in ${won} of ${y.length} years</h2><p class="sub">Orange = beat Nifty 500</p><div class="dots">${y.map(r=>`<i title="${r[0]}: ${pc(r[1],1)} against ${pc(r[2],1)}" style="background:${r[1]>r[2]?"#c4501a":"#3a5388"}">${String(r[0]).slice(2)}</i>`).join("")}</div></div>
  <div class="panel"><h2>Where the money is now</h2><div style="display:flex;gap:18px;align-items:center;margin-top:12px">${donut(mix(),112)}<div style="font-size:15px;line-height:1.75">${mix().map(([n,v])=>`<div><b style="display:inline-block;width:11px;height:11px;border-radius:3px;background:${TYPEC[n]};margin-right:7px"></b>${n} <b>${Math.round(v*100)}%</b></div>`).join("")}</div></div></div></div>`;
  lines($("#hero"),{days:k,series:[{n:OURS,v:a,c:C[OURS],w:3,area:1},{n:MKT,v:b,c:C[MKT]}],h:innerWidth<760?260:370,top:26,zero:!range||range>36,flags:innerWidth<760?[]:flags,bands:D.storms.map(q=>[q.high,q.low]),fmt:inr,fmtAxis:short,label:"Growth of one lakh rupees"});
  view.querySelectorAll("[data-m]").forEach(q=>q.onclick=()=>{range=+q.dataset.m||null;show(0)})}
 
-const st={how:"one",amt:{one:100000,sip:10000},start:Math.max(T[0],Date.UTC(2018,0,1)/DAY)};
+const st={how:"one",amt:{one:100000,sip:10000},start:Math.min(Math.max(T[0],Date.UTC(2018,0,1)/DAY),addM(T[N-1],-12)<T[0]?T[0]:addM(T[N-1],-12))};
 function xirr(f){const t=f.map(q=>(q[0]-f[0][0])/365),v=r=>f.reduce((s,q,i)=>s+q[1]/(1+r)**t[i],0);let a=-.99,b=10;if(v(a)*v(b)>0)return null;for(let i=0;i<90;i++){const m=(a+b)/2;v(a)*v(m)>0?a=m:b=m}return(a+b)/2}
 function invest(){const i0=at(st.start),A=st.amt[st.how],pay=[];if(st.how=="sip")for(let m=0;;m++){const d=addM(st.start,m);if(d>T[N-1])break;pay.push(at(d))}else pay.push(i0);
  const k=T.slice(i0),paid=[],vals={};const lt=pay.map(j=>addM(T[j],12));LINES.forEach(n=>{const g=D.gross[n],o=new Array(N-i0).fill(0);if(g)pay.forEach((j,q)=>{for(let i=j;i<N;i++){const x=g[i]/g[j];o[i-i0]+=A*(x>1?x-(x-1)*D.tax[T[i]>lt[q]?0:1]:x)}});else{let u=0,p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i){u+=A/V[n][i];p++}o[i-i0]=u*V[n][i]}}vals[n]=o});let p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i)p++;paid.push(p*A)}
@@ -528,7 +488,7 @@ function machine(){const months=[];for(let m=0;;m++){const d=dt(T[0]),q=Date.UTC
 
 let pick=0;
 function storms(){const S=D.storms,better=S.filter(s=>s.ours>s.mkt).length;
- view.innerHTML=`<div class="top"><div><h1>It fell less in ${better} of ${S.length} big market falls</h1><p class="sub">The deepest falls of Nifty 500 since 2010, and what the portfolio did over the same days (back-tested). Choose one to look closer.</p></div></div>
+ view.innerHTML=`<div class="top"><div><h1>It fell less in ${better} of ${S.length} big market falls</h1><p class="sub">The deepest falls of Nifty 500 since ${dt(T[0]).getUTCFullYear()}, and what the portfolio did over the same days (back-tested). Choose one to look closer.</p></div></div>
  <div class="grid g2" style="grid-template-columns:${innerWidth>1050?"2fr 3fr":"1fr"}"><div class="panel" style="padding:10px">${S.map((s,i)=>`<button class="storm" data-i="${i}" aria-pressed="${i==pick}"><b>${s.name||mon(s.high)+" to "+mon(s.low)}</b>${pair(s.ours,s.mkt,x=>pc(x,1))}</button>`).join("")}</div>
  <div class="panel"><h2 id="sh"></h2><p class="sub" id="sp" style="margin-bottom:12px"></p>${key([OURS,MKT])}<div class="chart" id="sc"></div></div></div>
  <div class="panel" style="margin-top:16px"><h2>The portfolio's own biggest fall was ${pc(-D.worst[0])}</h2><p class="sub" style="margin-bottom:10px">Nifty 500's was ${pc(-D.worst[1])}. The chart shows how far each was below its previous high, week by week.</p>${key([OURS,MKT])}<div class="chart" id="dd"></div></div>`;

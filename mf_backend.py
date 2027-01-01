@@ -99,6 +99,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     t["Price / NAV"] = [px.get(i, s)[b] for i, s, b in zip(t["Index"], t["Scheme"], t["_bar"])]
     paid_in = np.where(t["Scheme"].eq(mfp.CASH), 1.0, 1 - cost)           # moving waiting cash costs nothing
     t["Units"] = np.where(mfp.money_in(t["Action"]), paid_in, -1) * t["Amount"] / t["Price / NAV"]
+    t.loc[t["Action"].eq(mfp.KEEP), "Units"] = 0.0                         # the old scheme is held: nothing is bought or sold
     t["Portfolio value"] = t["Date"].map(eq)
 
     # the same holdings, valued on every trading day
@@ -107,7 +108,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
     days = tri["Nifty"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
     parts = []
-    for (index, scheme), g in t.groupby(["Index", "Scheme"], sort=False):
+    for (index, scheme), g in mfp.moves(t).groupby(["Index", "Scheme"], sort=False):
         s = mfp.daily_price(px, index, scheme, tri, gold)
         units, paid, part, first_buy, state = 0.0, 0.0, 0, None, {}
         for r in g.sort_values("_bar", kind="stable").itertuples(index=False):
@@ -183,8 +184,9 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
             ("15. Which fund is bought", f"Each fund gets its best edge of the last {mf_zone.LOOKBACK} months. Highest edge wins; ties go to the higher sigma-row total, then "
              f"IR-column total, then bigger AUM (today's AUM is used for every date). Funds with an edge above {mf_zone.MIN_EDGE:g} come first. "
              f"If there are too few, an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. "
-             "One fund never fills two parts. The index is never bought: when a signal buys a part and no other fund passes, the money waits as cash "
-             "without a return, is checked every month, and buys the first fund that passes."),
+             "One fund never fills two parts. The index is never bought: when a signal buys a part and no other fund passes, the old fund (or gold) is not sold. "
+             "It is held (KEEP SCHEME in the trades), checked every month, and sold only when a new fund passes. "
+             "Only on the very first buy, with no old fund to hold, the money waits as cash."),
             ("16. How many funds", "The weight of an index is split into parts and every part is a different fund: "
              + "; ".join(f"{w}% = {' + '.join(f'{p}%' for p in mfp.parts_of(w / 100))}" for w in rank_w if w)
              + ". The best fund gets the first part, the second best the next one. Gold is always one GOLDBEES holding."),
@@ -193,7 +195,7 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
             ("18. Weight goes down", "Whole parts are sold until the parts of the new weight are left. If there is a choice between funds with "
              "the same part, the oldest goes first (FIFO); if they were bought on the same day, the one with the lower return goes. Exception: "
              + ", ".join(f"{a}% → {b}%" for a, b in sorted(mfp.LOW_RETURN_FIRST)) + " always sells the one with the lower return since it was bought. "
-             "Waiting cash is used before any fund is sold."),
+             "A part that still waits for a fund goes before any fund picked for that index."),
             ("19. How long a fund is held", f"After {mfp.MAX_YEARS} year, if no signal has sold it by then, it is swapped for the best new fund that passes step 15. "
              "Only that part moves; nothing else is rebalanced. If no new fund passes, the old one is held and "
              "checked again every month until one does. Gold is not replaced."),

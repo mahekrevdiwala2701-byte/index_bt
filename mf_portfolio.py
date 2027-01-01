@@ -18,8 +18,10 @@ Rules
   6. A scheme is bought only if its zone edge was above 1 in the month of the buy or the 2 months before.
      If too few schemes have that, an edge above 0.8 in 4 months is enough. A lower edge is never bought.
      One scheme never fills two parts. The index is never bought. When a signal buys a part and no scheme passes,
-     the money of that part waits as cash (no return) and is checked every month (CHECK_MONTHS) until one passes.
-     When a weight goes down, waiting cash is used before any scheme is sold.
+     the scheme (or gold) that would be sold for it is NOT sold: it is held, with no trade, and the part is checked
+     every month (CHECK_MONTHS) until a scheme passes. Only then is the old one sold and the new one bought.
+     When a weight goes down, parts that still wait for a scheme go before any scheme that was picked for the index.
+     Cash is held only if no scheme passes on the very first buy, because there is no old scheme to hold then.
   7. Tax (tax.py) is paid on every sale. Every value is after the tax that is due if all is sold that day.
 Gold has no scheme data in this project, so gold is one GOLDBEES holding: rules 2 and 5 do not apply to it.
 """
@@ -42,9 +44,10 @@ CATEGORY = {"Nifty": "Large Cap", "Midcap": "Mid Cap", "Smallcap": "Small Cap"}
 GOLD = "GOLDBEES"
 HISTORY_START = date(2010, 1, 1)               # default Start date, and the earliest one that can be picked
 MAX_YEARS = 1                                  # a scheme held longer than this is swapped for a new scheme
-CHECK_MONTHS = 1                               # no scheme passes: hold the old one (or cash) and look again after this many months
-CASH = "Cash (no scheme passed yet)"           # money of a part that waits for a scheme
+CHECK_MONTHS = 1                               # no scheme passes: hold the old one and look again after this many months
+CASH = "Cash (no scheme passed yet)"           # only if no scheme passes on the very first buy
 CASH_IN, CASH_OUT = "KEEP CASH", "USE CASH"    # trades of waiting cash; all others start with BUY or SELL
+KEEP = "KEEP SCHEME"                           # not a trade: the old scheme is held because no new one passed
 # weight of an index -> size of each scheme in it, best scheme first. A weight that is not listed is cut
 # into 20s and the rest: 40 -> 20 + 20, 10 -> 10, 35 -> 20 + 15, 65 -> 20 + 20 + 20 + 5.
 SPLIT = {50: (20, 20, 10), 30: (20, 10), 20: (20,)}
@@ -127,6 +130,11 @@ def money_in(actions: pd.Series) -> pd.Series:
     return actions.str.startswith("BUY") | actions.eq(CASH_IN)
 
 
+def moves(trades: pd.DataFrame) -> pd.DataFrame:
+    """Only the rows in which something was bought or sold."""
+    return trades[trades["Action"].ne(KEEP)]
+
+
 def replay(trades: pd.DataFrame, price: pd.Series, bar_price: np.ndarray, cost: float) -> pd.DataFrame:
     """Units, and the tax due if all is sold, of one holding on every day of price. trades = all trades of this
     holding, bar_price = Prices.get() of it."""
@@ -154,7 +162,7 @@ def daily_value(px: "Prices", trades: pd.DataFrame, eq: pd.Series, tri: dict, go
     Columns: "Before tax" = market value (tax of past sales is paid), "After tax" = if all is sold that day."""
     days = tri["Nifty"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
     out = pd.DataFrame(0.0, index=days, columns=["Before tax", "After tax"])
-    for (index, scheme), t in trades.groupby(["Index", "Scheme"]):
+    for (index, scheme), t in moves(trades).groupby(["Index", "Scheme"]):
         s = daily_price(px, index, scheme, tri, gold).reindex(days, method="ffill").fillna(0.0)
         r = replay(t, s, px.get(index, scheme), cost)
         out["Before tax"] += r["Units"] * s
@@ -177,16 +185,24 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
     split=False holds every index as one piece: no parts from SPLIT and no swapping after MAX_YEARS."""
     first, lots, trades, equity = min(targets), [], [], []
     weight = dict.fromkeys(INDICES, 0.0)
+    books = {}                                                  # (index, scheme) -> its purchases, for the tax
+    # lot["Wait"] is None, or {"For", "Slot", "Part", "Since", "Failed", "Why"}: the lot is an old scheme that is held
+    # only until a scheme of the index "For" passes. Lots with the same "Slot" wait for the same new scheme.
+
+    def price_of(lot, i):
+        return px.get(lot["Index"], lot["Scheme"])[i]
 
     def value(lot, i):
-        return lot["units"] * px.get(lot["Index"], lot["Scheme"])[i]
+        return lot["units"] * price_of(lot, i)
 
     def tax_due(lot, i):
-        return lot["Tax lots"].due(px.dates[i], px.get(lot["Index"], lot["Scheme"])[i])
+        """Share of this lot in the tax of its scheme (a scheme can be in two lots when a part of it waits)."""
+        book = books[lot["Index"], lot["Scheme"]]
+        return book.due(px.dates[i], price_of(lot, i)) * lot["units"] / book.units
 
     def gain(lot, i):
         """Return since the lot was bought."""
-        return px.get(lot["Index"], lot["Scheme"])[i] / lot["Buy price"] - 1
+        return price_of(lot, i) / lot["Buy price"] - 1
 
     def log(i, action, lot, part, amount, why, sale=(np.nan, np.nan, "")):
         trades.append({"Date": px.dates[i], "Action": action, "Index": lot["Index"], "Scheme": lot["Scheme"],
@@ -196,38 +212,41 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
 
     def next_check(lot):
         """After this date the lot is due for a swap: MAX_YEARS after the buy, then CHECK_MONTHS later each time
-        no new scheme passed. Waiting cash: every CHECK_MONTHS."""
-        if lot["Scheme"] == CASH:
-            return lot["Bought on"] + pd.DateOffset(months=CHECK_MONTHS * (1 + lot["Failed checks"]))
+        no new scheme passed. A lot that waits for a scheme of another index: every CHECK_MONTHS."""
+        if lot["Wait"]:
+            return lot["Wait"]["Since"] + pd.DateOffset(months=CHECK_MONTHS * (1 + lot["Wait"]["Failed"]))
         return lot["Bought on"] + pd.DateOffset(years=MAX_YEARS, months=CHECK_MONTHS * lot["Failed checks"])
 
-    def buy(i, index, part, money, why, found=None):
-        """found = (scheme, reason) if it is already picked."""
-        held = {x["Scheme"] for x in lots if x["Index"] == index}
-        scheme, reason = found or pick(index, px.dates[i], held)
+    def wait_for(i, index, part, why):
+        return {"For": index, "Slot": object(), "Part": part, "Since": px.dates[i], "Failed": 0, "Why": why}
+
+    def buy(i, index, part, money, why, found):
+        """found = (scheme, reason). The scheme is None only if nothing passed and there is no old scheme to hold."""
+        scheme, reason = found
         waits = scheme is None
         if waits:
-            scheme, reason = CASH, f"{reason}, so the money waits as cash and is checked every month"
+            scheme, reason = CASH, f"{reason}, and there is no old scheme to hold, so the money waits as cash and is checked every month"
         price = px.get(index, scheme)[i]
         if not price > 0:
             raise ValueError(f"{scheme} has no price on {px.dates[i]:%d/%m/%Y}")
         lot = {"Index": index, "Scheme": scheme, "Part": part, "Bought on": px.dates[i],
                "units": money * (1 - cost * (not waits)) / price, "Buy price": price, "Why picked": reason,
-               "Failed checks": 0, "Tax lots": tax.Lots()}
-        lot["Tax lots"].buy(px.dates[i], lot["units"], money)
+               "Failed checks": 0, "Wait": wait_for(i, index, part, reason) if waits else None}
+        books.setdefault((index, scheme), tax.Lots()).buy(px.dates[i], lot["units"], money)
         lots.append(lot)
         log(i, CASH_IN if waits else "BUY", lot, part, money, "; ".join(x for x in (why, reason) if x))
 
-    def buy_more(i, lot, part, money, why):
-        """Make a holding bigger; its buy price becomes the average."""
-        price = px.get(lot["Index"], lot["Scheme"])[i]
-        waits = lot["Scheme"] == CASH
-        log(i, CASH_IN if waits else "BUY MORE", lot, part, money, why)
-        units = money * (1 - cost * (not waits)) / price
-        lot["Tax lots"].buy(px.dates[i], units, money)
+    def grow(lot, part, units, price):
+        """Add units to a lot; its buy price becomes the average."""
         lot["Buy price"] = (lot["units"] * lot["Buy price"] + units * price) / (lot["units"] + units)
         lot["units"] += units
         lot["Part"] += part
+
+    def buy_more(i, lot, part, money, why):
+        log(i, "BUY MORE", lot, part, money, why)
+        units = money * (1 - cost) / price_of(lot, i)
+        books[lot["Index"], lot["Scheme"]].buy(px.dates[i], units, money)
+        grow(lot, part, units, price_of(lot, i))
 
     def sell(i, lot, part, why):
         """Sell some or all of the part of one lot; returns the money after cost and tax."""
@@ -235,23 +254,28 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
         share = 1.0 if whole else part / lot["Part"]
         amount, is_cash = value(lot, i) * share, lot["Scheme"] == CASH
         fee = 0.0 if is_cash else cost
-        sale = lot["Tax lots"].sell(px.dates[i], lot["units"] * share, px.get(lot["Index"], lot["Scheme"])[i] * (1 - fee))
+        sale = books[lot["Index"], lot["Scheme"]].sell(px.dates[i], lot["units"] * share, price_of(lot, i) * (1 - fee))
         log(i, CASH_OUT if is_cash else "SELL" if whole else "SELL PART", lot, part, amount, why,
             (np.nan, np.nan, "") if is_cash else sale)
         if whole:
             lots[:] = [x for x in lots if x is not lot]
         else:
-            lot["units"] *= 1 - part / lot["Part"]
+            lot["units"] *= 1 - share
             lot["Part"] -= part
         return amount * (1 - fee) - sale[1]
 
     def change(i, index, old, new):
-        """Sell what no longer fits the new weight. Returns (money, [(lot or None, part to buy)])."""
+        """What no longer fits the new weight, and what is missing. Nothing is sold here.
+        Returns ([{"lot", "part", "why"}] to let go, [(lot or None, part to buy)])."""
         need = parts_of(new) if split and index != "Gold" else [round(new * 100)] if new > 1e-9 else []
         by_return = (round(old * 100), round(new * 100)) in LOW_RETURN_FIRST
-        # first in this list = first to be sold; waiting cash goes before any scheme
-        queue = sorted((x for x in lots if x["Index"] == index),
-                       key=lambda x: (x["Scheme"] != CASH, *((gain(x, i),) if by_return else (x["Bought on"], gain(x, i)))))
+        move = f"{index} {old:.0%} → {new:.0%}"
+        # parts that still wait for a scheme of this index are let go first; the part is looked at again if it is still needed
+        out = [{"lot": x, "part": x["Part"], "why": f"{move}, was held only until a {index} scheme passed"}
+               for x in lots if x["Wait"] and x["Wait"]["For"] == index]
+        # first in this list = first to be sold
+        queue = sorted((x for x in lots if x["Index"] == index and not x["Wait"]),
+                       key=lambda x: (gain(x, i),) if by_return else (x["Bought on"], gain(x, i)))
         stay = []
         for lot in reversed(queue):                             # the last to be sold keeps its place first
             if lot["Part"] in need:
@@ -259,7 +283,7 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
                 stay.append(lot)
         go = [x for x in queue if not any(x is y for y in stay)]
         rule = "lowest return first" if by_return else "oldest first"
-        cash, orders = 0.0, []
+        orders = []
         for part in list(need):                                 # no lot of this size: resize one (e.g. 40 -> 30)
             lot = next((x for x in reversed(go) if x["Part"] > part), None) or next(iter(reversed(go)), None)
             if lot is None:
@@ -267,62 +291,142 @@ def run(px: Prices, targets: dict, pick, cost: float, initial: float, split: boo
             need.remove(part)
             go = [x for x in go if x is not lot]
             if lot["Part"] > part:
-                cash += sell(i, lot, lot["Part"] - part, f"{index} {old:.0%} → {new:.0%}, cut to {part}%")
-            else:
+                out.append({"lot": lot, "part": lot["Part"] - part, "why": f"{move}, cut to {part}%"})
+            elif lot["Part"] < part:
                 orders.append((lot, part - lot["Part"]))
         for lot in go:
-            why = f"{index} {old:.0%} → {new:.0%}"
-            rivals = [x for x in stay if x["Part"] == lot["Part"] and CASH not in (x["Scheme"], lot["Scheme"])]
+            why = move
+            rivals = [x for x in stay if x["Part"] == lot["Part"]]
             if rivals:                                          # there was a choice: show both sides of it
                 why += f", {rule}: {lot['Part']}% part, bought {lot['Bought on']:%d/%m/%Y}, return {gain(lot, i):.1%}; kept " + \
                     ", ".join(f"{x['Scheme']} (bought {x['Bought on']:%d/%m/%Y}, {gain(x, i):.1%})" for x in rivals)
-            cash += sell(i, lot, lot["Part"], why)
-        return cash, orders + [(None, p) for p in need]
+            out.append({"lot": lot, "part": lot["Part"], "why": why})
+        return out, orders + [(None, p) for p in need]
+
+    def take(out, piece, part):
+        """Take a part back from the list of what is let go. Returns it as a lot of its own."""
+        lot = piece["lot"]
+        piece["part"] -= part
+        if piece["part"] <= 0:
+            out[:] = [x for x in out if x is not piece]
+        if part >= lot["Part"]:
+            return lot
+        own = {**lot, "Part": part, "units": lot["units"] * part / lot["Part"]}
+        lot["units"] -= own["units"]
+        lot["Part"] -= part
+        lots.append(own)
+        return own
+
+    def back_home(i, out, index, lot, part, why):
+        """The index needs a part again, and a scheme of it was held only until another index had one: use it, no trade.
+        Returns (lot of the index or None, part that is still missing)."""
+        for piece in [x for x in out if x["lot"]["Wait"] and x["lot"]["Index"] == index and x["lot"]["Scheme"] != CASH]:
+            if part <= 0 or (index != "Gold" and (lot is not None or piece["part"] != part)):
+                continue
+            size = min(part, piece["part"])
+            own = take(out, piece, size)
+            log(i, KEEP, own, size, value(own, i), f"{why}: already held, so no trade is needed")
+            part -= size
+            if lot is None:
+                own["Wait"], lot = None, own
+            else:                                               # gold is always one holding
+                lots[:] = [x for x in lots if x is not own]
+                grow(lot, size, own["units"], own["Buy price"])
+        return lot, part
+
+    def hold_old(i, out, index, part, why):
+        """No scheme passed for this part: hold what would have been sold for it. Returns the part with nothing to hold."""
+        wait = wait_for(i, index, part, why)
+        while part > 0 and out:
+            # first what already waits for this index, then a holding of the same size, then the best return
+            piece = min(out, key=lambda x: (x["lot"]["Scheme"] == CASH, not (x["lot"]["Wait"] and x["lot"]["Wait"]["For"] == index),
+                                            x["part"] != part, x["part"] < part, -gain(x["lot"], i)))
+            size = min(part, piece["part"])
+            own = take(out, piece, size)
+            own["Wait"] = wait
+            log(i, KEEP, own, size, value(own, i), f"{why}, so this is held until a {index} scheme passes (checked every month)")
+            part -= size
+        wait["Part"] -= part
+        return part
 
     for i in range(first, len(px.dates)):
         if i in targets:
             new = targets[i]
             start = not lots
-            cash, orders = float(initial) if start else 0.0, []
-            for n in INDICES:                                   # sell first, in every index
+            out, orders = [], []
+            for n in INDICES:                                   # what goes and what is missing, in every index
                 if abs(new[n] - weight[n]) > 1e-9:
-                    money, todo = change(i, n, weight[n], new[n])
-                    cash += money
-                    orders += [(n, lot, part) for lot, part in todo]
-            points = sum(part for *_, part in orders)
-            for n, lot, part in orders:                         # then buy; biggest part = best scheme
+                    less, more = change(i, n, weight[n], new[n])
+                    out += less
+                    orders += [(n, lot, part) for lot, part in more]
+            todo, failed = [], []
+            for n, lot, part in orders:                         # biggest part = best scheme
                 text = f"First signal: {n} {new[n]:.0%}" if start else f"{n} {weight[n]:.0%} → {new[n]:.0%}"
+                lot, part = back_home(i, out, n, lot, part, text)
+                if part <= 0:
+                    continue
+                found = None
+                if lot is None:                                 # look first, sell only if there is a new scheme
+                    gone = [x["lot"] for x in out if x["part"] >= x["lot"]["Part"]]
+                    taken = {x["Scheme"] for x in lots if x["Index"] == n and not any(x is y for y in gone)}
+                    found = pick(n, px.dates[i], taken | {f[0] for m, _, _, _, f in todo if m == n and f})
+                    if found[0] is None:
+                        failed.append((n, part, text, found))
+                        continue
+                todo.append((n, lot, part, text, found))
+            for n, part, text, found in failed:
+                part = hold_old(i, out, n, part, f"{text}; {found[1]}")
+                if part > 0:                                    # the very first buy: no old scheme to hold
+                    todo.append((n, None, part, text, found))
+            cash = float(initial) if start else 0.0
+            for x in out:                                       # sell first
+                cash += sell(i, x["lot"], x["part"], x["why"])
+            points = sum(part for _, _, part, _, _ in todo)
+            for n, lot, part, text, found in todo:              # then buy
                 if lot is None:
-                    buy(i, n, part, cash * part / points, text)
+                    buy(i, n, part, cash * part / points, text, found)
                 else:
                     buy_more(i, lot, part, cash * part / points, text)
             weight = dict(new)
         for n in INDICES if split else ():
-            old = [x for x in lots if x["Index"] == n and n != "Gold" and px.dates[i] > next_check(x)]
-            old.sort(key=lambda x: -x["Part"])                  # the best new scheme gets the biggest part
+            due = [[x] for x in lots if x["Index"] == n and n != "Gold" and not x["Wait"] and px.dates[i] > next_check(x)]
+            slots = {}
+            for x in lots:
+                if x["Wait"] and x["Wait"]["For"] == n and px.dates[i] > next_check(x):
+                    slots.setdefault(id(x["Wait"]["Slot"]), []).append(x)
+            due += slots.values()
+            due.sort(key=lambda g: -sum(x["Part"] for x in g))  # the best new scheme gets the biggest part
             taken = {x["Scheme"] for x in lots if x["Index"] == n}      # also those swapped out today
-            for x in old:
+            for group in due:
+                x, part = group[0], sum(x["Part"] for x in group)
                 found = pick(n, px.dates[i], taken)             # look first, sell only if there is a new scheme
-                if found[0] is None:
-                    x["Failed checks"] += 1                     # hold it (or the cash), look again next month
+                if found[0] is None:                            # hold it, look again next month
+                    if x["Wait"]:
+                        x["Wait"]["Failed"] += 1                # shared by the whole group
+                    else:
+                        x["Failed checks"] += 1
                     continue
                 taken.add(found[0])
-                late = f" (no new scheme passed in {x['Failed checks']} earlier monthly checks)" if x["Failed checks"] else ""
-                if x["Scheme"] == CASH:
-                    money = sell(i, x, x["Part"], f"A scheme passed after {x['Failed checks'] + 1} monthly checks: {found[0]}")
-                    buy(i, n, x["Part"], money, "Bought with the cash that waited for a scheme", found)
+                if x["Wait"]:
+                    checks = x["Wait"]["Failed"] + 1
+                    names = " + ".join(y["Scheme"] for y in group)
+                    money = sum(sell(i, y, y["Part"], f"Was held until a {n} scheme passed; {found[0]} passed at monthly check {checks}")
+                                for y in group)
+                    buy(i, n, part, money, f"Replaces {names}, which was held until a {n} scheme passed", found)
                     continue
-                money = sell(i, x, x["Part"], f"Held more than {MAX_YEARS} year, swapped for {found[0]}{late}")
-                buy(i, n, x["Part"], money, f"Replaces {x['Scheme']}, held more than {MAX_YEARS} year", found)
+                late = f" (no new scheme passed in {x['Failed checks']} earlier monthly checks)" if x["Failed checks"] else ""
+                money = sell(i, x, part, f"Held more than {MAX_YEARS} year, swapped for {found[0]}{late}")
+                buy(i, n, part, money, f"Replaces {x['Scheme']}, held more than {MAX_YEARS} year", found)
         equity.append(sum(value(x, i) - tax_due(x, i) for x in lots))
 
     eq = pd.Series(equity, index=px.dates[first:])
     held = pd.DataFrame([{"Index": x["Index"], "Scheme": x["Scheme"], "Part %": x["Part"], "Bought on": x["Bought on"],
-                          "Replace after": pd.NaT if x["Index"] == "Gold" else next_check(x),
+                          "Replace after": next_check(x) if x["Wait"] or x["Index"] != "Gold" else pd.NaT,
+                          "Waiting for": x["Wait"]["For"] if x["Wait"] else "",
                           "Value": value(x, len(px.dates) - 1), "Tax if sold": tax_due(x, len(px.dates) - 1),
                           "Return %": (px.get(x["Index"], x["Scheme"])[-1] / x["Buy price"] - 1) * 100,
                           "Why picked": x["Why picked"]} for x in lots])
-    held.insert(5, "Weight %", held["Value"] / held["Value"].sum() * 100)
+    held.insert(6, "Weight %", held["Value"] / held["Value"].sum() * 100)
     held["_order"] = held["Index"].map(INDICES.index)
     held = held.sort_values(["_order", "Part %", "Bought on"], ascending=[True, False, True]).drop(columns="_order").reset_index(drop=True)
     return eq, pd.DataFrame(trades), held
@@ -446,7 +550,8 @@ def render(oldest_first: bool = True) -> None:
                  "because schemes already held are not rebalanced. Part % is the size a scheme was bought for: "
                  + "; ".join(f"{w}% = {' + '.join(map(str, p))}" for w, p in SPLIT.items())
                + f". Replace after = {MAX_YEARS} year after the buy; if no scheme passed then, the next monthly check. "
-                 f"{CASH} = money of a part for which no scheme passes the edge limit; it is checked every month.")
+                 "Waiting for = the signal moved this money to that index, but no scheme there passes the edge limit yet. "
+                 "The old scheme is held until one does; this is checked every month.")
 
     st.subheader("Which scheme would be picked today")
     ranking = {}
@@ -504,7 +609,7 @@ def render(oldest_first: bool = True) -> None:
             "- **The ratio signals look ahead too**: their regression lines are fitted on all weeks.\n"
             f"- **AUM is the {aum_day} figure for every date.** Older AUM is not in this project.\n"
             "- **Only funds that exist today are in the data.** Closed or merged funds are missing.\n"
-            f"- **Too few schemes with an edge above {mf_zone.MIN_EDGE:g}?** Then an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. One scheme never fills two parts; the money of a part still left over waits as cash, without a return, until a scheme passes. The index is never bought.\n"
+            f"- **Too few schemes with an edge above {mf_zone.MIN_EDGE:g}?** Then an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. One scheme never fills two parts; if a part is still left over, the old scheme is not sold: it is held until a new scheme passes (checked every month). Only on the very first buy, with no old scheme to hold, the money waits as cash. The index is never bought.\n"
             f"- **Held more than {MAX_YEARS} year?** The scheme is swapped for a new one that passes the same limits. If none passes, it is kept and checked again every month.\n"
             "- **A high edge can rest on very few months.** A zone that never lost scores 5 even with one month in it.\n"
             f"- **{tax.TEXT}.** Oldest units are sold first. Losses do not lower the tax on other gains, and the yearly "

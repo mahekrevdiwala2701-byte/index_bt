@@ -1,24 +1,209 @@
+===== 31-12-2026 10:24 =====
+Login OK
+Downloading nifty_midcap100 from 2026-12-28 to 2026-12-30 ...
+  Rows: 992 before, 992 now. Latest close 60416.95, data up to 2026-12-30
+Downloading nifty_smallcap100 from 2026-12-28 to 2026-12-30 ...
+  Rows: 991 before, 991 now. Latest close 19259.55, data up to 2026-12-30
+Done. Files are in C:\Users\Mahek Revdiwala\OneDrive\Desktop\Arham\Index_bt\data
 85 schemes found
 1/85 Aditya Birla Sun Life Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 2/85 BAJAJ FINSERV LARGE CAP FUND
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 3/85 BANDHAN LARGE CAP FUND
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 4/85 BANK OF INDIA LARGE CAP FUND
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 5/85 BARODA BNP PARIBAS LARGE CAP FUND
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 6/85 DSP Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 7/85 Edelweiss Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 8/85 Franklin India Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 9/85 HDFC Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 10/85 ICICI Prudential Large Cap Fund (erstwhile Bluechip Fund)
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 11/85 ITI Large Cap Fund
-  up to 2026-12-29 (mfapi: 2026-12-24)
+  up to 2026-12-30 (mfapi: 2026-12-24)
 12/85 Kotak Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+13/85 LIC MF Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+14/85 Nippon India Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+15/85 PGIM India Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+16/85 Parag Parikh Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+17/85 quant Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+18/85 SBI Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+19/85 Tata Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+20/85 Taurus Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+21/85 Union Largecap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+22/85 UTI - Large Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+23/85 Aditya Birla Sun Life Midcap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+24/85 Axis Midcap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+25/85 Baroda BNP Paribas Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+26/85 DSP Midcap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+27/85 Edelweiss Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+28/85 Franklin India Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+29/85 HDFC Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+30/85 ITI Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+31/85 LIC MF Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+32/85 Nippon India Growth Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+33/85 PGIM India Midcap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+34/85 Quant Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+35/85 SBI MIDCAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+36/85 Sundaram Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+37/85 Tata Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+38/85 Taurus Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+39/85 TRUSTMF MID CAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+40/85 Union Midcap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+41/85 UTI - Mid Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+42/85 Abakkus Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+43/85 Aditya Birla Sun Life Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+44/85 Bajaj Finserv Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+45/85 BANDHAN Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+46/85 BANK OF INDIA SMALL CAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+47/85 Baroda BNP Paribas Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+48/85 DSP Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+49/85 Edelweiss Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+50/85 Franklin India Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+51/85 HDFC Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+52/85 ITI Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+53/85 Kotak Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+54/85 LIC MF Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+55/85 Motilal Oswal Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+56/85 Nippon India Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+57/85 PGIM India Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+58/85 Quant Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+59/85 QUANTUM SMALL CAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+60/85 SBI SMALL CAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+61/85 Sundaram Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+62/85 Tata Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+63/85 The Wealth Company Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+64/85 TRUSTMF SMALL CAP FUND
+  up to 2026-12-30 (mfapi: 2026-12-24)
+65/85 Union Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+66/85 Axis Large Cap Fund
+  112277 = Axis Large Cap Fund - Regular Plan - Growth Option
+  up to 2026-12-30 (mfapi: 2026-12-24)
+67/85 Canara Robeco Large Cap Fund
+  113221 = Canara Robeco Large Cap Fund - Regular Plan - GROWTH OPTION
+  up to 2026-12-30 (mfapi: 2026-12-24)
+68/85 HSBC Large Cap Fund
+  101594 = HSBC Large Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+69/85 Invesco India Large Cap Fund
+  112098 = Invesco India Large Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+70/85 Mirae Asset Large Cap Fund
+  107578 = Mirae Asset Large Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+71/85 Sundaram Large Cap Fund
+  148504 = Sundaram Large Cap Fund ( Formerly Know as Sundaram Blue Chip Fund) - Regular Plan - GROWTH
+  up to 2026-12-30 (mfapi: 2026-12-24)
+72/85 Bandhan Mid Cap Fund
+  150402 = BANDHAN MID CAP FUND - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+73/85 Canara Robeco Mid Cap Fund
+  150816 = Canara Robeco Mid Cap Fund - Regular Plan - Growth Option
+  up to 2026-12-30 (mfapi: 2026-12-24)
+74/85 HSBC Mid Cap Fund
+  151034 = HSBC Midcap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+75/85 ICICI Prudential Mid Cap Fund
+  102528 = ICICI Prudential Mid Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+76/85 Invesco India Mid Cap Fund
+  105503 = Invesco India Mid Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+77/85 Kotak Mid Cap Fund
+  104908 = Kotak Mid Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+78/85 Mirae Asset Mid Cap Fund
+  147479 = Mirae Asset Midcap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+79/85 Axis Small Cap Fund
+  125350 = Axis Small Cap Fund - Regular Plan - Growth Option
+  up to 2026-12-30 (mfapi: 2026-12-24)
+80/85 Canara Robeco Small Cap Fund
+  146127 = Canara Robeco Small Cap Fund - Regular Plan - GROWTH OPTION
+  up to 2026-12-30 (mfapi: 2026-12-24)
+81/85 HSBC Small Cap Fund
+  151133 = HSBC Small Cap Fund
+  up to 2026-12-30 (mfapi: 2026-12-24)
+82/85 ICICI Prudential Small Cap Fund
+  106823 = ICICI Prudential Small Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+83/85 Invesco India Small Cap Fund
+  145139 = Invesco India Small Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+84/85 Mirae Asset Small Cap Fund
+  153198 = Mirae Asset Small Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+85/85 UTI Small Cap Fund
+  148617 = UTI Small Cap Fund - Regular Plan - Growth
+  up to 2026-12-30 (mfapi: 2026-12-24)
+Done. 85 files saved in C:\Users\Mahek Revdiwala\OneDrive\Desktop\Arham\Index_bt\data_regular
+Latest NAV date: 2026-12-30 in 85 of 85 files
+Updating TRI benchmarks...
+NIFTY 500: added 1 days, up to 2026-12-30
+NIFTY 100: added 1 days, up to 2026-12-30
+NIFTY MIDCAP 100: added 1 days, up to 2026-12-30
+NIFTY SMLCAP 100: added 1 days, up to 2026-12-30
+Calculating IR...
+IR saved for 85 schemes in C:\Users\Mahek Revdiwala\OneDrive\Desktop\Arham\Index_bt\data_ir: {'Small Cap': 31, 'Large Cap': 28, 'Mid Cap': 26}
+Sending the data to GitHub...
+ALL OK

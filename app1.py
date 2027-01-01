@@ -40,6 +40,7 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
 
 import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
+import tax  # noqa: E402
 from dashboard import INDICES, WEIGHT_SCHEMES  # noqa: E402
 from portfolio import drawdown, inr, yearly_returns  # noqa: E402
 from portfolio_data import (AMOUNT, BENCH, COST, DOUBLE_LINES, FUND, INDEX, MIN_DOUBLED, MULTIPLE,  # noqa: E402
@@ -184,7 +185,7 @@ def doubling_section(d: pd.DataFrame):
                    "dates have doubled so far, so it is not compared.")
     st.caption(f"Each date in a year is a separate start, and the figure is their average time to reach {MULTIPLE:g} times "
                f"the start value. {OURS} is the \"{INDEX}\" line above: indices and gold bought by the signals. "
-               "It and gold use weekly values, the TRI indices use every trading day.")
+               "It and gold use weekly values, the TRI indices use every trading day. Doubled = after tax.")
 
 
 def admin_password() -> str:
@@ -254,11 +255,12 @@ def fund_tables(held: pd.DataFrame, trades: pd.DataFrame, rank_w: tuple):
     with st.expander(f"Every fund bought and sold ({len(trades)} trades)"):
         t = trades.iloc[::-1]
         t = t.assign(Asset=t["Index"].map(ASSET), Fund=t["Scheme"].map(fund_name))
-        st.dataframe(t[["Date", "Action", "Asset", "Fund", "Part %", "Amount", "Bought on", "Return %", "Reason"]],
+        st.dataframe(t[["Date", "Action", "Asset", "Fund", "Part %", "Amount", "Bought on", "Return %", "Held for", "Tax", "Reason"]],
                      hide_index=True, width="stretch", height=420, column_config={
                          "Date": day(format="DD/MM/YYYY"), "Bought on": day(format="DD/MM/YYYY"),
                          "Part %": num("Part", format="%d%%"), "Amount": num("Amount (₹)", format="%.0f"),
-                         "Return %": num("Return", format="%.1f%%")})
+                         "Return %": num("Return", format="%.1f%%"), "Tax": num("Tax (₹)", format="%.0f")})
+        st.caption(f"Tax paid on all sales: {inr(trades['Tax'].sum())}. {tax.TEXT}.")
 
 
 # ---------------------------------------------------------------- page
@@ -300,7 +302,8 @@ def show(res: dict, scheme: str, rank_w: tuple) -> None:
                            for m in stats.values()], index=list(stats)))
     st.caption(f"{INDEX} uses the same weights and dates, but buys the Nifty 100, Midcap 100 and Smallcap 100 "
                "indices (dividends included) and gold instead of funds. "
-               "The TRI lines put all the money in that one index on the first day and hold it.")
+               "The TRI lines put all the money in that one index on the first day and hold it. "
+               f"{tax.TEXT}, on the day of the sale. Every line shows what is left after tax if all of it is sold on that day.")
 
     doubling_section(res["doubling"])
 
@@ -327,7 +330,8 @@ def show(res: dict, scheme: str, rank_w: tuple) -> None:
     st.caption(
         f"**About these numbers.** This is a back-test on past data, not the record of a real account. {known} "
         "Fund values are actual regular-plan NAVs, after fund expenses. "
-        f"{cost}, exit load and tax are not deducted, and would lower the result. "
+        f"{cost} and exit load are not deducted, and would lower the result. {tax.TEXT}; the yearly tax-free amount, "
+        "cess and surcharge are not counted. "
         "Only funds that exist today are included, which can flatter past results. "
         f"{BENCH} includes dividends. Risk-free rate {RISK_FREE:.0%}. "
         "Past performance does not guarantee future returns.")

@@ -11,6 +11,7 @@ import streamlit as st
 
 import mf_portfolio as mfp
 import mf_zone
+import tax
 from common import CHANNEL_WIDTH, WEEKS_1Y, make_signal
 from portfolio import TRI_FILE, WEEKS_PER_YEAR, build_targets, load_tri, metrics, rebalance_bars, tri_curve
 
@@ -95,13 +96,17 @@ def weekly_tri(index: str) -> pd.Series:
     return d.groupby(d.index.to_period("W")).last()
 
 
-def days_to_double(s: pd.Series) -> pd.Series:
-    """For every start date: calendar days until the first later date on which the value is MULTIPLE times
-    the start value. NaN = not reached yet."""
-    v, day = s.to_numpy(float), s.index.to_numpy()
+def days_to_double(s: pd.Series, taxed: bool) -> pd.Series:
+    """For every start date: calendar days until the first later date on which the value after tax is MULTIPLE times
+    the start value. NaN = not reached yet. taxed=False: s is a price, so the tax since each start date is taken off
+    here. taxed=True: s is already after tax."""
+    v, day, long_from = s.to_numpy(float), s.index.to_numpy(), (s.index + tax.YEAR).to_numpy()
     out = np.full(len(v), np.nan)
     for i in range(len(v) - 1):
-        hit = v[i + 1:] >= MULTIPLE * v[i]
+        g = v[i + 1:] / v[i]
+        if not taxed:
+            g = g - np.where(day[i + 1:] > long_from[i], tax.LONG_TERM, tax.SHORT_TERM) * np.maximum(g - 1, 0)
+        hit = g >= MULTIPLE
         j = hit.argmax()
         if hit[j]:
             out[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D")
@@ -112,7 +117,7 @@ def doubling_by_year(lines: dict) -> pd.DataFrame:
     """One row per line and start year: average years to double (only starts that did) and share doubled."""
     rows = []
     for name, s in lines.items():
-        days = days_to_double(s)
+        days = days_to_double(s, name == OURS)
         g = days.groupby(days.index.year)
         rows.append(pd.DataFrame({"Line": name, "Years": g.mean() / 365, "Share": g.count() / g.size()}))
     return pd.concat(rows).rename_axis("Year").reset_index()
@@ -133,13 +138,16 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     tri, error = load_tri()
     bench = None if tri is None else tri_curve(prices, tri, min(targets), COST, AMOUNT)
     curves = {FUND: eq, INDEX: index_eq, BENCH: bench}
+    # the lines that never sell, before tax: needed to work out the tax for other start dates
+    gross = {} if tri is None else {BENCH: tri_curve(prices, tri, min(targets), COST, AMOUNT, taxed=False)}
     for name, index in TRI_LINES.items():               # same money, bought once on the first day and held
         curves[name] = tri_curve(prices, weekly_tri(index), min(targets), COST, AMOUNT)
+        gross[name] = tri_curve(prices, weekly_tri(index), min(targets), COST, AMOUNT, taxed=False)
     if any(c is None or c.isna().any() for c in curves.values()):
         raise ValueError(f"missing prices or benchmark ({error})")
     # the TRI files have every trading day; the portfolio and gold have one value a week
     first, last = eq.index[0], eq.index[-1]
     double = {OURS: index_eq, **{n: daily_tri(i).loc[first:last] for n, i in TRI_LINES.items()},
               "Gold": prices.set_index("Date")["Gold"].astype(float).loc[first:last]}
-    return {"curves": curves, "held": held, "trades": trades,
+    return {"curves": curves, "gross": gross, "held": held, "trades": trades,
             "ratios": ratios(curves), "doubling": doubling_by_year(double)}

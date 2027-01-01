@@ -20,6 +20,7 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
 
 import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
+import tax  # noqa: E402
 from common import CHANNEL_WIDTH, GOLD_SHEET_ID, WEEKS_1Y, make_signal  # noqa: E402
 from dashboard import INDICES, WEIGHT_SCHEMES  # noqa: E402
 from portfolio import TRI_FILE, build_targets, inr, rebalance_bars  # noqa: E402
@@ -98,28 +99,6 @@ def daily_gold(weekly: pd.Series) -> pd.Series:
         return weekly
 
 
-def daily_value(px, trades: pd.DataFrame, eq: pd.Series, tri: dict, gold: pd.Series) -> pd.Series:
-    """The backend values the portfolio once a week. Same holdings, valued on every trading day."""
-    days = tri["Nifty 100"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
-    index_line = {"Nifty": "Nifty 100", "Midcap": "Midcap 100", "Smallcap": "Smallcap 100"}
-    total = pd.Series(0.0, index=days)
-    for (index, scheme), t in trades.groupby(["Index", "Scheme"]):
-        price = px.get(index, scheme)[t["_bar"].to_numpy()]
-        net = np.where(t["Action"].str.startswith("BUY"), 1 - COST, -1)
-        units = pd.Series(net * t["Amount"].to_numpy() / price, index=t["Date"].to_numpy()).groupby(level=0).sum()
-        units = units.reindex(days, fill_value=0.0).cumsum()
-        if index == "Gold":
-            s = gold
-        elif scheme == mfp.INDEX_FUND[index]:
-            s = tri[index_line[index]]
-        else:
-            s = px.navs[mfp.CATEGORY[index]][scheme].dropna()
-        total += units.where(units.abs() > 1e-7, 0.0) * s.reindex(days, method="ffill").fillna(0.0)
-    if (total.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
-        raise ValueError("daily and weekly portfolio values do not agree")
-    return total
-
-
 def fund_name(name: str) -> str:
     """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
     if name == mfp.GOLD:
@@ -146,17 +125,37 @@ def calculate(stamp: tuple) -> dict:
     eq, trades, held = mfp.run(px, targets, mfp.zone_picker(basis, (START, end)), COST, 100_000)
     tri = {n: read_tri(f) for n, f in TRI_LINES.items()} | {BENCH: read_tri(TRI_FILE.name)}
     gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
-    nav = pd.DataFrame({OURS: daily_value(px, trades, eq, tri, gold)})
-    for n in (BENCH, *TRI_LINES):
-        nav[n] = tri[n].reindex(nav.index, method="ffill")
-    nav["Gold"] = gold.reindex(nav.index, method="ffill")
+    by_index = dict(zip(("Nifty", "Midcap", "Smallcap"), (tri[n] for n in TRI_LINES)))
+    ours = mfp.daily_value(px, trades, eq, by_index, gold, COST)
+    nav = ours[["After tax"]].set_axis([OURS], axis=1)
+    gross = pd.DataFrame({n: s.reindex(nav.index, method="ffill") for n, s in
+                          {BENCH: tri[BENCH], **{n: tri[n] for n in TRI_LINES}, "Gold": gold}.items()})   # before tax
+    for n in gross:
+        nav[n] = tax.after_tax(gross[n], gross[n].iloc[0])
     if nav.isna().any().any():
         raise ValueError("a line has missing prices")
+    our_tax = ours["Total tax"] / nav[OURS].iloc[0] * 100
     nav = nav / nav.iloc[0] * 100
     held = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name),
                          "Share": held["Weight %"] / 100})
     held = held.groupby(["Type", "Fund"], as_index=False)["Share"].sum()      # nothing about why or when is kept
-    return {"nav": nav, "held": held}
+    return {"nav": nav, "gross": gross, "tax": our_tax, "held": held}
+
+
+def growth(nav: pd.DataFrame, gross: pd.DataFrame, a, days) -> pd.DataFrame:
+    """What 1 rupee invested on day a became after tax, on each of the days. A line that never sells pays tax on
+    its gain since day a (gross = before tax). Our portfolio pays tax all the time, so its after-tax value is used."""
+    out = nav.loc[days] / nav.loc[a]
+    for n in out.columns.intersection(gross.columns):
+        out[n] = tax.multiple((gross.loc[days, n] / gross.at[a, n]).to_numpy(), a, days)
+    return out
+
+
+def tax_since(nav: pd.DataFrame, gross: pd.DataFrame, our_tax: pd.Series, a, days) -> pd.DataFrame:
+    """Total tax so far, on each of the days, for 1 rupee invested on day a. our_tax is on the scale of nav."""
+    net = growth(nav, gross, a, days)
+    return pd.DataFrame({n: (gross.loc[days, n] / gross.at[a, n] - net[n] if n in gross else
+                             (our_tax[days] - our_tax[a]) / nav.at[a, n]).clip(lower=0) for n in nav})
 
 
 def years_between(a, b) -> float:
@@ -171,14 +170,15 @@ def fall(s: pd.Series) -> pd.Series:
     return s / s.cummax() - 1
 
 
-def trailing(nav: pd.DataFrame) -> pd.DataFrame:
+def trailing(nav: pd.DataFrame, gross: pd.DataFrame) -> pd.DataFrame:
     """Return to the last day. Longer than 1 year = per year."""
     last, rows = nav.index[-1], {}
     for name, months in {"1 month": 1, "3 months": 3, "6 months": 6, "1 year": 12, "3 years": 36,
                          "5 years": 60, "10 years": 120}.items():
         since = last - pd.DateOffset(months=months)
         if since >= nav.index[0]:
-            rows[name] = (nav.iloc[-1] / nav.loc[:since].iloc[-1]) ** (1 / max(1, months / 12)) - 1
+            a = nav.loc[:since].index[-1]
+            rows[name] = growth(nav, gross, a, nav.index[-1:]).iloc[0] ** (1 / max(1, months / 12)) - 1
     rows["Since start"] = nav.apply(cagr)
     return pd.DataFrame(rows).T
 
@@ -193,12 +193,15 @@ def by_month(s: pd.Series) -> pd.Series:
     return ends / ends.shift(1).fillna(s.iloc[0]) - 1
 
 
-def rolling(nav: pd.DataFrame, years: int) -> pd.DataFrame:
+def rolling(nav: pd.DataFrame, gross: pd.DataFrame, years: int) -> pd.DataFrame:
     """Yearly return of every possible holding period of this length, one row per start day."""
     ends = nav.index + pd.DateOffset(years=years)
     ok = ends <= nav.index[-1]
-    end = nav.reindex(ends[ok], method="ffill")
-    return pd.DataFrame((end.to_numpy() / nav[ok].to_numpy()) ** (1 / years) - 1, index=nav.index[ok], columns=nav.columns)
+    end = nav.index[nav.index.searchsorted(ends[ok], side="right") - 1]
+    g = pd.DataFrame(nav.loc[end].to_numpy() / nav[ok].to_numpy(), index=nav.index[ok], columns=nav.columns)
+    for n in g.columns.intersection(gross.columns):
+        g[n] = tax.multiple(gross.loc[end, n].to_numpy() / gross.loc[g.index, n].to_numpy(), g.index, end)
+    return g ** (1 / years) - 1
 
 
 def worst_falls(nav: pd.DataFrame, count: int = 5) -> pd.DataFrame:
@@ -216,14 +219,18 @@ def worst_falls(nav: pd.DataFrame, count: int = 5) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def doubling(nav: pd.DataFrame) -> tuple:
+def doubling(nav: pd.DataFrame, gross: pd.DataFrame) -> tuple:
     """(average years to double by start year, share of start dates that doubled)."""
     day = nav.index.to_numpy()
     out = pd.DataFrame(np.nan, index=nav.index, columns=nav.columns)
     for n in nav:
-        v, col = nav[n].to_numpy(), np.full(len(nav), np.nan)
+        v, col = (gross if n in gross else nav)[n].to_numpy(), np.full(len(nav), np.nan)
+        long_from = (nav.index + tax.YEAR).to_numpy()
         for i in range(len(v) - 1):
-            hit = v[i + 1:] >= 2 * v[i]
+            g = v[i + 1:] / v[i]
+            if n in gross:                                       # tax on the gain since this start date
+                g = g - np.where(day[i + 1:] > long_from[i], tax.LONG_TERM, tax.SHORT_TERM) * np.maximum(g - 1, 0)
+            hit = g >= 2
             j = hit.argmax()
             if hit[j]:
                 col[i] = (day[i + 1 + j] - day[i]) / np.timedelta64(1, "D") / 365
@@ -246,7 +253,7 @@ def xirr(flows: list) -> float | None:
     return (lo + hi) / 2
 
 
-def invest(nav: pd.DataFrame, start: pd.Timestamp, amount: float, monthly: bool) -> tuple:
+def invest(nav: pd.DataFrame, gross: pd.DataFrame, start: pd.Timestamp, amount: float, monthly: bool) -> tuple:
     """(daily value of every line, money paid in up to each day, payment days)."""
     days = nav.loc[start:].index
     if monthly:
@@ -255,8 +262,10 @@ def invest(nav: pd.DataFrame, start: pd.Timestamp, amount: float, monthly: bool)
     else:
         paid_on = days[:1]
     count = pd.Series(1.0, index=paid_on).groupby(level=0).sum()
-    units = (1 / nav.loc[count.index]).mul(count * amount, axis=0).reindex(days).fillna(0).cumsum()
-    return units * nav.loc[days], (count * amount).reindex(days).fillna(0).cumsum(), paid_on
+    value = pd.DataFrame(0.0, index=days, columns=nav.columns)
+    for d, n in count.items():                                   # every payment pays tax on its own gain
+        value.loc[d:] += n * amount * growth(nav, gross, d, days[days >= d])
+    return value, (count * amount).reindex(days).fillna(0).cumsum(), paid_on
 
 
 def quarters(s: pd.Series) -> list:
@@ -327,8 +336,9 @@ def colour(names):
 
 
 def line_chart(wide: pd.DataFrame, axis: alt.Axis, text, height: int = 360, colours: dict = COLOURS,
-               every_day: bool = False):
-    """Lines with one tooltip that shows every value of the day."""
+               every_day: bool = False, taxes: pd.DataFrame | None = None):
+    """Lines with one tooltip that shows every value of the day. taxes = total tax of the lines: shown in the tooltip,
+    and as a dashed line for the first one."""
     if len(wide) > 800 and not every_day:                                         # long periods: one point a week is enough to draw
         wide = wide.groupby(wide.index.to_period("W")).tail(1)
     names = list(wide.columns)
@@ -336,6 +346,8 @@ def line_chart(wide: pd.DataFrame, axis: alt.Axis, text, height: int = 360, colo
     long = wide.melt("Date", names[::-1], var_name="Line", value_name="Value")          # first line drawn on top
     for n in names:
         wide[n] = wide[n].map(text)
+        if taxes is not None and n in taxes:
+            wide[n] += [f"  (tax {text(v)})" for v in taxes[n].reindex(wide["Date"])]
     long_period = (wide["Date"].iloc[-1] - wide["Date"].iloc[0]).days > 3 * 365
     x = alt.X("Date:T", title=None, axis=alt.Axis(grid=False, format="%Y" if long_period else "%b %y",
                                                   tickCount="year" if long_period else 8, labelOverlap=True))
@@ -344,6 +356,10 @@ def line_chart(wide: pd.DataFrame, axis: alt.Axis, text, height: int = 360, colo
         strokeWidth=alt.condition(alt.datum.Line == names[0], alt.value(2.6), alt.value(1.6)),
         color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
                         scale=alt.Scale(domain=names, range=[colours[n] for n in names])))
+    if taxes is not None:
+        dashed = taxes[names[0]].reindex(wide["Date"]).rename("Tax").rename_axis("Date").reset_index()
+        lines += alt.Chart(dashed).mark_line(strokeWidth=2, strokeDash=[5, 4], color=colours[names[0]]).encode(
+            x=x, y=alt.Y("Tax:Q", title=None, axis=axis))
     near = alt.selection_point(nearest=True, on="pointerover", fields=["Date"], empty=False, clear="pointerout")
     rule = alt.Chart(wide).mark_rule(color="#8b95a5").encode(
         x=x, opacity=alt.condition(near, alt.value(0.7), alt.value(0)),
@@ -389,7 +405,7 @@ def month_heatmap(s: pd.Series):
 
 # ---------------------------------------------------------------- sections
 
-def overview(nav: pd.DataFrame, held: pd.DataFrame):
+def overview(nav: pd.DataFrame, gross: pd.DataFrame, our_tax: pd.Series, held: pd.DataFrame):
     last = nav.index[-1]
     left, right = st.columns([3, 2], vertical_alignment="bottom")
     left.markdown("#### Growth of ₹1,00,000")
@@ -400,15 +416,19 @@ def overview(nav: pd.DataFrame, held: pd.DataFrame):
     months = choices[pick]
     part = nav if months is None else nav.loc[last - pd.DateOffset(months=months):]
     part = part[[OURS, *also]]
-    line_chart(part / part.iloc[0] * 100_000, rupee_axis(), inr, 380)
+    taxes = tax_since(part, gross, our_tax, part.index[0], part.index) * 100_000
+    part = growth(part, gross, part.index[0], part.index) * 100_000
+    line_chart(part, rupee_axis(), inr, 380, taxes=taxes)
+    st.caption("Dashed line = total tax of the portfolio so far: paid on past sales, plus due if everything is sold that day. "
+               "It is already taken off the value lines. Point at the graph to see the tax of every line.")
     if also:
-        end = part.iloc[-1] / part.iloc[0] * 100_000
+        end = part.iloc[-1]
         st.caption(f"₹1,00,000 on {part.index[0]:%d %b %Y} became: " + " · ".join(f"{n} {inr(end[n])}" for n in part) + ".")
 
     a, b = st.columns(2, gap="large")
     with a:
         st.markdown("#### Returns to date")
-        t = trailing(nav[[OURS, BENCH]])
+        t = trailing(nav[[OURS, BENCH]], gross)
         t["Difference"] = t[OURS] - t[BENCH]
         show = pd.DataFrame({OURS: t[OURS].map(lambda v: pct(v, True)), BENCH: t[BENCH].map(lambda v: pct(v, True)),
                              "Difference": t["Difference"].map(lambda v: f"{v * 100:+.1f} pts")})
@@ -430,7 +450,7 @@ def share_bars(d: pd.DataFrame, name: str):
                     .properties(height=max(120, 46 * len(d))), width="stretch")
 
 
-def my_investment(nav: pd.DataFrame):
+def my_investment(nav: pd.DataFrame, gross: pd.DataFrame, our_tax: pd.Series):
     st.markdown("#### What would my money have become?")
     first, last = nav.index[0].date(), nav.index[-1].date()
     c = st.columns([1.2, 1, 1, 2], vertical_alignment="bottom")
@@ -440,7 +460,7 @@ def my_investment(nav: pd.DataFrame):
                                key="sip_amount" if monthly else "one_amount")
     start = c[2].date_input("Starting on", date(2018, 1, 1), min_value=first, max_value=last, format="DD/MM/YYYY", key="from")
     also = c[3].multiselect("Compare with", [BENCH, *OTHERS], default=[BENCH], key="my_compare")
-    value, paid, paid_on = invest(nav[[OURS, *also]], pd.Timestamp(start), amount, monthly)
+    value, paid, paid_on = invest(nav[[OURS, *also]], gross, pd.Timestamp(start), amount, monthly)
     if len(value) < 2:
         st.info("Please choose an earlier date.")
         return
@@ -464,7 +484,13 @@ def my_investment(nav: pd.DataFrame):
                 delta_color="off", delta_arrow="off", border=True)
     chart = value.copy()
     chart["Money put in"] = paid
-    line_chart(chart, rupee_axis(), inr, 340, COLOURS | {"Money put in": "#cbd5e1"})
+    taxes = pd.DataFrame(0.0, index=value.index, columns=value.columns)
+    for d in paid_on:                                            # every payment has its own tax
+        later = value.index[value.index >= d]
+        taxes.loc[d:] += amount * tax_since(nav[list(value)], gross, our_tax, d, later)
+    line_chart(chart, rupee_axis(), inr, 340, COLOURS | {"Money put in": "#cbd5e1"}, taxes=taxes)
+    st.caption("Dashed line = total tax of the portfolio so far: paid on past sales, plus due if everything is sold that day. "
+               "It is already taken off the value lines. Point at the graph to see the tax of every line.")
     low = (value[OURS] / paid - 1)
     if low.min() < 0:
         st.caption(f"At the lowest point, on {low.idxmin():%d %b %Y}, the investment was {abs(low.min()):.1%} below the money put in.")
@@ -477,7 +503,7 @@ def my_investment(nav: pd.DataFrame):
     s = nav[OURS]
     rows = []
     for q, b in quarters(s):
-        p, n = s.loc[b:] / s[b], nav[BENCH].loc[b:] / nav[BENCH][b]
+        p, n = s.loc[b:] / s[b], growth(nav[[BENCH]], gross, b, nav.index[-1:])[BENCH]
         rows.append({"Invested on": q.date(), "₹1,00,000 is now": inr(100_000 * p.iloc[-1]), "Growth": p.iloc[-1] - 1,
                      f"{BENCH} growth": n.iloc[-1] - 1, "Lowest point": p.min() - 1})
     t = pd.DataFrame(rows).iloc[::-1]
@@ -495,7 +521,7 @@ def my_investment(nav: pd.DataFrame):
         st.download_button("Download the Excel file", st.session_state["excel"], "portfolio_daily_by_quarter.xlsx", type="primary")
 
 
-def returns(nav: pd.DataFrame):
+def returns(nav: pd.DataFrame, gross: pd.DataFrame):
     two = nav[[OURS, BENCH]]
     st.markdown("#### Return in each year")
     y = by_year(two)
@@ -511,7 +537,7 @@ def returns(nav: pd.DataFrame):
     st.markdown("#### Does holding longer help?")
     rows, marks = [], []
     for n in (1, 3, 5, 7, 10):
-        r = rolling(two, n)
+        r = rolling(two, gross, n)
         if len(r) < 250:
             continue
         name = f"{n} year" + ("s" if n > 1 else "")
@@ -560,10 +586,10 @@ def risk(nav: pd.DataFrame):
         st.caption(f"Sharpe ratio = return above {RISK_FREE:.0%} for each unit of ups and downs. Higher is better.")
 
 
-def doubling_section(nav: pd.DataFrame):
+def doubling_section(nav: pd.DataFrame, gross: pd.DataFrame):
     names = [OURS, *OTHERS]
     st.markdown("#### How many years to double the money?")
-    years, share = doubling(nav[names])
+    years, share = doubling(nav[names], gross)
     full = years[(share == 1).all(axis=1)]
     if len(full):
         avg = full.mean()
@@ -601,11 +627,13 @@ def about_text() -> list:
     look = ("Decisions use only data that was available on each date, except fund size: today's figure is used to settle ties." if ONLY_KNOWN_DATA else
             "The model uses some data from after each decision date, so an investor at the time could not have achieved "
             "this result.")
-    cost = "Transaction costs, exit load and tax are" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Exit load and tax are"
+    cost = "Transaction costs and exit load are" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Exit load is"
     return [
         "These results are a back-test: today's method applied to past data. They are not the record of a real account.",
         look,
         f"{cost} not deducted, and would lower the result. Fund values are regular-plan NAVs, after fund expenses.",
+        f"{tax.TEXT}. Every value is what is left after tax if all of it is sold on that day. "
+        "The yearly tax-free amount, cess and surcharge are not counted.",
         "Only funds that exist today are included, which can flatter past results.",
         "Nifty 500, Nifty 100, Midcap 100 and Smallcap 100 are total return indices (dividends included). Gold is the GOLDBEES price.",
         "Mutual fund investments are subject to market risks. Past performance does not guarantee future returns.",
@@ -626,16 +654,16 @@ def main() -> None:
         logging.exception("client dashboard: could not be calculated")
         st.error("The latest data could not be loaded. Please try again in a few minutes.")
         return
-    nav, held = res["nav"], res["held"]
+    nav, gross, held = res["nav"], res["gross"], res["held"]
     first, last = nav.index[0], nav.index[-1]
-    st.caption(f"Back-tested results, {first:%d %b %Y} to {last:%d %b %Y}. Costs and tax are not deducted. "
+    st.caption(f"Back-tested results, {first:%d %b %Y} to {last:%d %b %Y}. After tax on gains. Costs are not deducted. "
                "Past performance does not guarantee future returns.")
     if not ONLY_KNOWN_DATA:
         st.warning("These results use some data from after each decision date. An investor at the time could not have achieved them.")
 
     two = nav[[OURS, BENCH]]
     rate, worst = two.apply(cagr), fall(two).min()
-    r3 = rolling(two, 3)
+    r3 = rolling(two, gross, 3)
     k = st.columns(4)
     k[0].metric("₹1,00,000 became", inr(1000 * nav[OURS].iloc[-1]), f"{BENCH}: {inr(1000 * nav[BENCH].iloc[-1])}",
                 delta_color="off", delta_arrow="off", border=True)
@@ -644,9 +672,9 @@ def main() -> None:
     k[3].metric("Made money over 3 years", share_of(r3[OURS] > 0), f"{BENCH}: {share_of(r3[BENCH] > 0)} of start days",
                 delta_color="off", delta_arrow="off", border=True)
 
-    sections = {"Overview": lambda: overview(nav, held), "My investment": lambda: my_investment(nav),
-                "Returns": lambda: returns(nav), "Risk": lambda: risk(nav),
-                "Years to double": lambda: doubling_section(nav), "Funds held": lambda: holdings(nav, held)}
+    sections = {"Overview": lambda: overview(nav, gross, res["tax"], held), "My investment": lambda: my_investment(nav, gross, res["tax"]),
+                "Returns": lambda: returns(nav, gross), "Risk": lambda: risk(nav),
+                "Years to double": lambda: doubling_section(nav, gross), "Funds held": lambda: holdings(nav, held)}
     for tab, draw in zip(st.tabs(list(sections)), sections.values()):
         with tab:
             st.fragment(draw)()                                  # a choice in one tab does not rerun the others

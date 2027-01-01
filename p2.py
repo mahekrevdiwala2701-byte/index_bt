@@ -1,14 +1,22 @@
 """Daily job: download the NAV history of Regular Growth Large, Mid and Small Cap funds,
 then calculate their information ratio (IR).
 
-Run:  python p2.py     (once a day; ir_store.py must be in the same folder)
+Run by itself every day:  python p2.py --setup     (type this once, on Windows)
+Run now, by hand:         python p2.py
+
+The daily run also updates the index prices (p1.py) and sends the new data to GitHub, so the online app gets it.
+What the last daily run did is in p2.log.
 
 NAVs -> data_regular/<Category>/<scheme> (<code>).csv
 IR   -> data_ir/<Category>/<scheme> (<code>).csv  and  data_ir/ir_summary.csv
 """
 import csv
+import os
 import re
+import subprocess
+import sys
 import time
+import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -190,5 +198,99 @@ def main():
         raise SystemExit(1)
 
 
+# ---------------------------------------------------------------- daily run
+
+ROOT = Path(__file__).resolve().parent
+TASK = "Index_bt daily update"
+# Funds publish the NAV of a day until 11 PM. The morning run picks up anything that came late.
+TIMES = ("23:30", "09:30")
+FOLDERS = ("data", "data_ir", "data_regular")  # only these are sent to GitHub, never code
+
+
+def git(*args):
+    """Run one git command. True if it worked."""
+    try:
+        r = subprocess.run(["git", *args], cwd=ROOT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           encoding="utf-8", errors="replace", timeout=600,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  git {args[0]}: {e}")
+        return False
+    if r.returncode and r.stdout.strip():
+        print(f"  git {args[0]}: {r.stdout.strip()[-600:]}")
+    return r.returncode == 0
+
+
+def send_to_github():
+    if not git("add", "--", *FOLDERS):
+        return False
+    if git("diff", "--cached", "--quiet", "--", *FOLDERS):
+        print("  no new data")
+    elif not git("commit", "-q", "-m", f"Daily data {datetime.now():%Y-%m-%d %H:%M}", "--", *FOLDERS):
+        return False
+    if git("push", "-q"):  # also sends what an earlier run could not send, e.g. without internet
+        return True
+    print("  getting the newer commits from GitHub first")
+    git("reset", "-q")  # only un-stages; every edited file stays as it is
+    if git("pull", "-q", "--no-rebase", "--no-edit"):
+        return git("push", "-q")
+    git("merge", "--abort")
+    return False
+
+
+def index_prices():
+    import p1  # here, so that python p2.py works without keys.py
+    p1.main()
+
+
+def daily():
+    """Everything of one day. One step failing does not stop the next one."""
+    print(f"===== {datetime.now():%d-%m-%Y %H:%M} =====", flush=True)
+    problems = []
+    for name, step in (("index prices (p1.py)", index_prices), ("NAV / TRI / IR", main)):
+        try:
+            step()
+        except SystemExit as e:  # raised at the end when a part of the step failed
+            if e.code:
+                problems.append(name)
+        except Exception:
+            traceback.print_exc(file=sys.stdout)
+            problems.append(name)
+    print("Sending the data to GitHub...", flush=True)
+    if not send_to_github():
+        problems.append("GitHub")
+    print("PROBLEM in: " + ", ".join(problems) if problems else "ALL OK", flush=True)
+    return 1 if problems else 0
+
+
+def setup():
+    """Add the daily run to Windows Task Scheduler, or replace it. True if it worked."""
+    def q(text):
+        return "'" + str(text).replace("'", "''") + "'"
+    python = Path(sys.executable).with_name("pythonw.exe")  # runs without a window
+    if not python.exists():
+        python = Path(sys.executable)
+    argument = f'"{Path(__file__).resolve()}" --daily'
+    triggers = ", ".join(f"(New-ScheduledTaskTrigger -Daily -At {q(t)})" for t in TIMES)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$a = New-ScheduledTaskAction -Execute {q(python)} -Argument {q(argument)} -WorkingDirectory {q(ROOT)}; "
+        "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -AllowStartIfOnBatteries "
+        "-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4); "
+        f"Register-ScheduledTask -TaskName {q(TASK)} -Action $a -Trigger @({triggers}) -Settings $s -Force | Out-Null")
+    if subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).returncode:
+        print("The daily run could NOT be added. Send a picture of this window.")
+        return False
+    print(f"Done. p2.py now runs by itself every day at {' and '.join(TIMES)}. Running it once now...", flush=True)
+    return True
+
+
 if __name__ == "__main__":
-    main()
+    if "--setup" in sys.argv:
+        raise SystemExit(daily() if setup() else 1)
+    if "--daily" in sys.argv:  # started by Windows: there is no window, so everything goes to p2.log
+        with (ROOT / "p2.log").open("w", encoding="utf-8") as sys.stdout:
+            sys.stderr = sys.stdout
+            code = daily()
+        raise SystemExit(code)

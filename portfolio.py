@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import tax
 from common import GOLD_GID, LARGECAP_GID, MIDCAP_GID, SMALLCAP_GID, load_index
 from dashboard import (INDICES, RANK_WEIGHTS, WEIGHT_SCHEMES, scheme_text, RATIOS, SIGNAL_COLS, build_signal_data,
                        changed_signals, colour, label, rank_weights, scores, signal_colour,
@@ -160,36 +161,45 @@ def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int,
 
 def backtest(prices: pd.DataFrame, targets: dict, cost: float, initial: float):
     """Buy the target weights on each rebalance bar, hold in between.
-    cost = fraction of every rupee bought or sold. Returns (equity curve, trade log)."""
+    cost = fraction of every rupee bought or sold. Tax (tax.py) is paid on every sale.
+    Returns (value after tax if all is sold on that day, trade log)."""
     px = prices[INDICES].to_numpy(dtype=float)
+    days = pd.DatetimeIndex(prices["Date"])
     first = min(targets)
     units = np.zeros(len(INDICES))
-    value = float(initial)
-    held = False
+    lots = [tax.Lots() for _ in INDICES]
+    cash = float(initial)                            # only before the first purchase
     equity, log = [], {}
     for i in range(first, len(prices)):
-        if held:
-            value = float((units * px[i]).sum())
         if i in targets:
             w = np.array([targets[i][n] for n in INDICES], dtype=float)
             current = units * px[i]
-            traded = float(np.abs(value * w - current).sum())
-            fee = traded * cost
-            before = value
-            value -= fee
-            units = value * w / px[i]
-            held = True
-            log[i] = {"Traded % of portfolio": traded / before * 100,
-                      "Cost": fee, "Value after": value}
-        equity.append(value)
-    index = pd.DatetimeIndex(prices["Date"].iloc[first:])
-    return pd.Series(equity, index=index), pd.DataFrame.from_dict(log, orient="index")
+            before = after = float(current.sum()) + cash
+            for _ in range(100):                     # cost and tax depend on the trades, and the trades on them
+                change = after * w - current
+                sold = np.minimum(np.maximum(-change, 0) / px[i], units)
+                fee = float(np.abs(change).sum()) * cost
+                due = sum(x.tax(days[i], n, p * (1 - cost))[1] for x, n, p in zip(lots, sold, px[i]))
+                last, after = after, before - fee - due
+                if abs(after - last) < 1e-9 * before:
+                    break
+            for k, x in enumerate(lots):
+                if sold[k] > 0:
+                    x.sell(days[i], sold[k], px[i][k] * (1 - cost))
+                elif change[k] > 0:
+                    x.buy(days[i], change[k] / px[i][k], change[k] * (1 + cost))
+            units, cash = after * w / px[i], 0.0
+            log[i] = {"Traded % of portfolio": float(np.abs(change).sum()) / before * 100,
+                      "Cost": fee, "Tax": due, "Value after": after}
+        equity.append(float((units * px[i]).sum()) - sum(x.due(days[i], p) for x, p in zip(lots, px[i])))
+    return pd.Series(equity, index=days[first:]), pd.DataFrame.from_dict(log, orient="index")
 
 
-def tri_curve(prices: pd.DataFrame, tri: pd.Series, first: int, cost: float, initial: float):
+def tri_curve(prices: pd.DataFrame, tri: pd.Series, first: int, cost: float, initial: float, taxed: bool = True):
     """Buy Nifty TRI on bar `first` (same day as the portfolio's first purchase) and hold.
     TRI weeks are matched to the portfolio's weekly bars; a missing TRI week uses the last
-    known value. Same entry cost as the other buy & hold curves. None if TRI has no data."""
+    known value. Same entry cost as the other buy & hold curves. None if TRI has no data.
+    taxed: the value left after tax if it is sold on that day."""
     weeks = prices["Date"].dt.to_period("W")
     px = tri.reindex(weeks).ffill().to_numpy(dtype=float)[first:]
     if len(px) == 0 or np.isnan(px[0]):
@@ -197,7 +207,8 @@ def tri_curve(prices: pd.DataFrame, tri: pd.Series, first: int, cost: float, ini
     px = pd.Series(px).ffill().to_numpy()
     value0 = initial * (1 - cost)
     equity = value0 * px / px[0]
-    return pd.Series(equity, index=pd.DatetimeIndex(prices["Date"].iloc[first:]))
+    out = pd.Series(equity, index=pd.DatetimeIndex(prices["Date"].iloc[first:]))
+    return tax.after_tax(out, initial) if taxed else out
 
 
 # ---------------------------------------------------------------- numbers
@@ -506,7 +517,8 @@ def render(oldest_first: bool = True) -> None:
     m5.metric("Sharpe", f"{me['Sharpe']:.2f}", f"{me['Sharpe'] - ref['Sharpe']:+.2f} vs {ref_label}")
     st.caption(f"{begin:%d/%m/%Y} to {port.index[-1]:%d/%m/%Y} ({me['Years']:.1f} years), "
                f"rebalance: {freq.lower()}, {len(trades)} rebalances, "
-               f"cost paid {inr(trades['Cost'].sum())}.")
+               f"cost paid {inr(trades['Cost'].sum())}, tax paid {inr(trades['Tax'].sum())}. {tax.TEXT}. Every line shows "
+               "what is left after tax if all of it is sold on that day.")
 
     # ---- growth and drawdown
     names = ["Portfolio"] + [b for b in BENCHMARKS if b in shown and b in curves]
@@ -598,9 +610,9 @@ def render(oldest_first: bool = True) -> None:
     # ---- every rebalance
     st.subheader("Every rebalance")
     log = table.merge(trades, left_on="_bar", right_index=True).drop(columns="_bar")
-    log["Cost"] = log["Cost"].map(inr)
+    log["Cost"], log["Tax"] = log["Cost"].map(inr), log["Tax"].map(inr)
     log["Value after"] = log["Value after"].map(inr)
-    log = log.rename(columns={"Cost": "Cost (₹)", "Value after": "Portfolio value (₹)"})
+    log = log.rename(columns={"Cost": "Cost (₹)", "Tax": "Tax (₹)", "Value after": "Portfolio value (₹)"})
     log = log.sort_values("Trade date", ascending=oldest_first)
     st.dataframe(
         log.style.map(signal_colour, subset=SIGNAL_COLS), hide_index=True,
@@ -619,8 +631,10 @@ def render(oldest_first: bool = True) -> None:
             "the buy / sell thresholds were chosen by looking at this same data. This flatters "
             "the backtest. Live results will usually be worse.\n"
             "- **Prices are index levels.** Nifty 100, Midcap 100 and Smallcap 100 exclude "
-            "dividends. GOLDBEES is a traded ETF price. Taxes, slippage and the ETF's expense "
+            "dividends. GOLDBEES is a traded ETF price. Slippage and the ETF's expense "
             "ratio beyond what the price already shows are not counted.\n"
+            f"- **{tax.TEXT}.** Oldest units are sold first. Losses do not lower the tax on other gains, and the "
+            "yearly tax-free amount, cess and surcharge are not counted.\n"
             "- **Nifty 500 TRI includes dividends, the portfolio's equity assets do not.** So "
             "the TRI benchmark has a built-in head start of roughly the dividend yield per year. "
             "It also covers the Nifty 500 universe, not Nifty 100. "

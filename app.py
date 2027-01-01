@@ -19,7 +19,6 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -36,6 +35,7 @@ st.set_page_config(page_title="Mutual Fund Portfolio", page_icon="📈", layout=
 
 import mf_portfolio as mfp  # noqa: E402
 import mf_zone  # noqa: E402
+import tax  # noqa: E402
 import portfolio_data as pdata  # noqa: E402
 from common import GOLD_SHEET_ID  # noqa: E402
 from dashboard import WEIGHT_SCHEMES  # noqa: E402
@@ -84,28 +84,6 @@ def daily_gold(weekly: pd.Series) -> pd.Series:
         return weekly
 
 
-def daily_value(px, trades: pd.DataFrame, eq: pd.Series, tri: dict, gold: pd.Series) -> pd.Series:
-    """The backend values the portfolio once a week. Same holdings, valued on every trading day."""
-    days = tri["Nifty 100"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
-    index_line = {"Nifty": "Nifty 100", "Midcap": "Midcap 100", "Smallcap": "Smallcap 100"}
-    total = pd.Series(0.0, index=days)
-    for (index, scheme), t in trades.groupby(["Index", "Scheme"]):
-        price = px.get(index, scheme)[t["_bar"].to_numpy()]
-        net = np.where(t["Action"].str.startswith("BUY"), 1 - COST, -1)
-        units = pd.Series(net * t["Amount"].to_numpy() / price, index=t["Date"].to_numpy()).groupby(level=0).sum()
-        units = units.reindex(days, fill_value=0.0).cumsum()
-        if index == "Gold":
-            s = gold
-        elif scheme == mfp.INDEX_FUND[index]:
-            s = tri[index_line[index]]
-        else:
-            s = px.navs[mfp.CATEGORY[index]][scheme].dropna()
-        total += units.where(units.abs() > 1e-7, 0.0) * s.reindex(days, method="ffill").fillna(0.0)
-    if (total.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
-        raise ValueError("daily and weekly portfolio values do not agree")
-    return total
-
-
 def fund_name(name: str) -> str:
     """'BANK OF INDIA LARGE CAP FUND' -> 'Bank of India Large Cap Fund'; short names like HDFC stay."""
     if name == mfp.GOLD:
@@ -128,22 +106,35 @@ def calculate(stamp: tuple) -> dict:
     prices = prices[prices["Date"] <= pd.Timestamp(end)].reset_index(drop=True)
     tri = {n: read_tri(f) for n, f in TRI_LINES.items()} | {BENCH: read_tri(TRI_FILE.name)}
     gold = daily_gold(prices.set_index("Date")["Gold"].astype(float))
-    nav = pd.DataFrame({OURS: daily_value(mfp.Prices(prices), res["trades"], week[OURS], tri, gold)})
+    by_index = dict(zip(("Nifty", "Midcap", "Smallcap"), (tri[n] for n in TRI_LINES)))
+    nav = mfp.daily_value(mfp.Prices(prices), res["trades"], week[OURS], by_index, gold, COST)[["After tax"]].set_axis([OURS], axis=1)
+    gross = pd.DataFrame(index=nav.index)                       # the lines that never sell, before tax
     for n in (BENCH, *TRI_LINES):
         # the days between two weekly values come from the TRI file, on the same scale as the weekly values
         day = tri[n].reindex(nav.index, method="ffill")
-        scale = (week[n] / day.reindex(week.index)).reindex(nav.index, method="ffill")
-        nav[n] = day * scale
+        scale = (res["gross"][SAME[n]] / day.reindex(week.index)).reindex(nav.index, method="ffill")
+        gross[n] = day * scale
+        nav[n] = tax.after_tax(gross[n], pdata.AMOUNT)
     nav.loc[week.index, list(week)] = week                      # every weekly value is exactly the one of app1.py
-    nav["Gold"] = gold.reindex(nav.index, method="ffill")
+    gross["Gold"] = gold.reindex(nav.index, method="ffill")
+    nav["Gold"] = tax.after_tax(gross["Gold"], gross["Gold"].iloc[0])
     if nav.isna().any().any():
         raise ValueError("a line has missing prices")
-    nav = nav / nav.iloc[0] * 100
+    nav, gross = nav / nav.iloc[0] * 100, gross / gross.iloc[0] * 100
     held = res["held"]
     held = pd.DataFrame({"Type": held["Index"].map(ASSET), "Fund": held["Scheme"].map(fund_name),
                          "Share": held["Weight %"] / 100})
     held = held.groupby(["Type", "Fund"], as_index=False)["Share"].sum()      # nothing about why or when is kept
-    return {"nav": nav, "week": week, "held": held, "stats": res["ratios"], "doubling": res["doubling"]}
+    return {"nav": nav, "gross": gross, "week": week, "held": held, "stats": res["ratios"], "doubling": res["doubling"]}
+
+
+def growth(nav: pd.DataFrame, gross: pd.DataFrame, a, days) -> pd.DataFrame:
+    """What 1 rupee invested on day a became after tax, on each of the days. A line that never sells pays tax on
+    its gain since day a (gross = before tax). Our portfolio pays tax all the time, so its after-tax value is used."""
+    out = nav.loc[days] / nav.loc[a]
+    for n in out.columns.intersection(gross.columns):
+        out[n] = tax.multiple((gross.loc[days, n] / gross.at[a, n]).to_numpy(), a, days)
+    return out
 
 
 def years_between(a, b) -> float:
@@ -158,14 +149,15 @@ def fall(s: pd.Series) -> pd.Series:
     return s / s.cummax() - 1
 
 
-def trailing(nav: pd.DataFrame) -> pd.DataFrame:
+def trailing(nav: pd.DataFrame, gross: pd.DataFrame) -> pd.DataFrame:
     """Return to the last day. Longer than 1 year = per year."""
     last, rows = nav.index[-1], {}
     for name, months in {"1 month": 1, "3 months": 3, "6 months": 6, "1 year": 12, "3 years": 36,
                          "5 years": 60, "10 years": 120}.items():
         since = last - pd.DateOffset(months=months)
         if since >= nav.index[0]:
-            rows[name] = (nav.iloc[-1] / nav.loc[:since].iloc[-1]) ** (1 / max(1, months / 12)) - 1
+            a = nav.loc[:since].index[-1]
+            rows[name] = growth(nav, gross, a, nav.index[-1:]).iloc[0] ** (1 / max(1, months / 12)) - 1
     rows["Since start"] = nav.apply(cagr)
     return pd.DataFrame(rows).T
 
@@ -175,12 +167,15 @@ def by_month(s: pd.Series) -> pd.Series:
     return ends / ends.shift(1).fillna(s.iloc[0]) - 1
 
 
-def rolling(nav: pd.DataFrame, years: int) -> pd.DataFrame:
+def rolling(nav: pd.DataFrame, gross: pd.DataFrame, years: int) -> pd.DataFrame:
     """Yearly return of every possible holding period of this length, one row per start day."""
     ends = nav.index + pd.DateOffset(years=years)
     ok = ends <= nav.index[-1]
-    end = nav.reindex(ends[ok], method="ffill")
-    return pd.DataFrame((end.to_numpy() / nav[ok].to_numpy()) ** (1 / years) - 1, index=nav.index[ok], columns=nav.columns)
+    end = nav.index[nav.index.searchsorted(ends[ok], side="right") - 1]
+    g = pd.DataFrame(nav.loc[end].to_numpy() / nav[ok].to_numpy(), index=nav.index[ok], columns=nav.columns)
+    for n in g.columns.intersection(gross.columns):
+        g[n] = tax.multiple(gross.loc[end, n].to_numpy() / gross.loc[g.index, n].to_numpy(), g.index, end)
+    return g ** (1 / years) - 1
 
 
 def quarters(s: pd.Series) -> list:
@@ -256,7 +251,7 @@ def day_number(day) -> int:
 def page_data(res: dict) -> dict:
     """Everything the browser gets. Results only."""
     nav, week, held, stats = res["nav"], res["week"], res["held"], res["stats"]
-    two = nav[[OURS, BENCH]]
+    two, gross = nav[[OURS, BENCH]], res["gross"]
     # months are taken from the weekly values too, so that the months of a year add up to app1.py's year
     months = week[[OURS, BENCH]].apply(by_month)
     yearly = yearly_returns({n: week[n] for n in (OURS, BENCH)}, pdata.AMOUNT) / 100
@@ -265,9 +260,10 @@ def page_data(res: dict) -> dict:
     d = res["doubling"].assign(Line=lambda x: x["Line"].str.removesuffix(" TRI"))
     years, share = (d.pivot(index="Year", columns="Line", values=c)[names] for c in ("Years", "Share"))
     full = years[(share == 1).all(axis=1)]
-    rolls = {n: rolling(two, n)[OURS] for n in (1, 3, 5, 7, 10)}
+    rolls = {n: rolling(two, gross, n)[OURS] for n in (1, 3, 5, 7, 10)}
     return {
         "days": [day_number(d) for d in nav.index], "nav": {n: nav[n].round(4).tolist() for n in nav},
+        "gross": {n: gross[n].round(4).tolist() for n in gross}, "tax": [tax.LONG_TERM, tax.SHORT_TERM],
         "held": held[["Type", "Fund", "Share"]].values.tolist(),
         "cagr": [stats[SAME[n]]["CAGR %"] / 100 for n in two],
         "worst": [stats[SAME[n]]["Max drawdown %"] / 100 for n in two],
@@ -278,7 +274,7 @@ def page_data(res: dict) -> dict:
         "capture": {"n": int((months[BENCH] < 0).sum()), "down": fell.tolist()},
         "years": [[int(y), *r] for y, r in zip(yearly.index, yearly.values.tolist())],
         "months": [[p.year, p.month, v] for p, v in months[OURS].items()],
-        "trailing": [[n, *r] for n, r in zip(trailing(two).index, trailing(two).values.tolist())],
+        "trailing": [[n, *r] for n, r in zip(trailing(two, gross).index, trailing(two, gross).values.tolist())],
         "rolling": [[n, r.min(), r.mean(), r.max(), (r > 0).mean()] for n, r in rolls.items() if len(r) >= 250],
         "storms": storms(nav),
         "doubling": {"names": names, "avg": full.mean().to_dict() if len(full) else None,
@@ -300,11 +296,13 @@ def about_text() -> list:
     look = ("Decisions use only data that was available on each date, except fund size: today's figure is used to settle ties." if ONLY_KNOWN_DATA else
             "The model uses some data from after each decision date, so an investor at the time could not have achieved "
             "this result.")
-    cost = "Transaction costs, exit load and tax are" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Exit load and tax are"
+    cost = "Transaction costs and exit load are" if COST == 0 else f"A cost of {COST:.2%} per trade is included. Exit load is"
     return [
         "These results are a back-test: today's method applied to past data. They are not the record of a real account.",
         look,
         f"{cost} not deducted, and would lower the result. Fund values are regular-plan NAVs, after fund expenses.",
+        f"{tax.TEXT}. Every value is what is left after tax if all of it is sold on that day. "
+        "The yearly tax-free amount, cess and surcharge are not counted.",
         "Only funds that exist today are included, which can flatter past results.",
         "Nifty 500, Nifty 100, Midcap 100 and Smallcap 100 are total return indices (dividends included). Gold is the GOLDBEES price.",
         "Mutual fund investments are subject to market risks. Past performance does not guarantee future returns.",
@@ -511,7 +509,7 @@ function overview(){
 const st={how:"one",amt:{one:100000,sip:10000},start:Math.max(T[0],Date.UTC(2018,0,1)/DAY)};
 function xirr(f){const t=f.map(q=>(q[0]-f[0][0])/365),v=r=>f.reduce((s,q,i)=>s+q[1]/(1+r)**t[i],0);let a=-.99,b=10;if(v(a)*v(b)>0)return null;for(let i=0;i<90;i++){const m=(a+b)/2;v(a)*v(m)>0?a=m:b=m}return(a+b)/2}
 function invest(){const i0=at(st.start),A=st.amt[st.how],pay=[];if(st.how=="sip")for(let m=0;;m++){const d=addM(st.start,m);if(d>T[N-1])break;pay.push(at(d))}else pay.push(i0);
- const k=T.slice(i0),paid=[],vals={};LINES.forEach(n=>{let u=0,p=0,o=[];for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i){u+=A/V[n][i];p++}o.push(u*V[n][i])}vals[n]=o});let p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i)p++;paid.push(p*A)}
+ const k=T.slice(i0),paid=[],vals={};const lt=pay.map(j=>addM(T[j],12));LINES.forEach(n=>{const g=D.gross[n],o=new Array(N-i0).fill(0);if(g)pay.forEach((j,q)=>{for(let i=j;i<N;i++){const x=g[i]/g[j];o[i-i0]+=A*(x>1?x-(x-1)*D.tax[T[i]>lt[q]?0:1]:x)}});else{let u=0,p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i){u+=A/V[n][i];p++}o[i-i0]=u*V[n][i]}}vals[n]=o});let p=0;for(let i=i0;i<N;i++){while(p<pay.length&&pay[p]==i)p++;paid.push(p*A)}
  const e=k.length-1,rate=n=>k[e]-k[0]<365?null:xirr([...pay.map(j=>[T[j],-A]),[k[e],vals[n][e]]]);return{k,paid,vals,pay,rate,A,e}}
 function machine(){const months=[];for(let m=0;;m++){const d=dt(T[0]),q=Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+m,1)/DAY;if(q>T[N-1]-30)break;months.push(Math.max(q,T[0]))}
  view.innerHTML=`<div class="top"><div><h1 id="tmh"></h1><p class="sub" id="tms"></p></div></div><div class="panel"><div class="ctl"><div class="seg" role="group" aria-label="How you invest"><button data-h="one">One time</button><button data-h="sip">Every month (SIP)</button></div><label><span id="al"></span><input type="number" id="amt" min="500" max="1000000000" step="500"></label><label>Start date<input type="date" id="sd" min="${iso(T[0])}" max="${iso(T[N-2])}"></label></div>
@@ -542,7 +540,7 @@ function storms(){const S=D.storms,better=S.filter(s=>s.ours>s.mkt).length;
  view.querySelectorAll(".storm").forEach(q=>q.onclick=()=>{pick=+q.dataset.i;go()});go()}
 
 function returns(){const M=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],yr=Object.fromEntries(D.years.map(r=>[r[0],r])),col=v=>{const t=Math.min(1,Math.abs(v)/.1)**.8,a=[32,55,104],b=v<0?[184,50,82]:[15,128,112];return`rgb(${a.map((q,i)=>Math.round(q+(b[i]-q)*t))})`},ys=[...new Set(D.months.map(r=>r[0]))].reverse(),mm={};D.months.forEach(r=>mm[r[0]+"-"+r[1]]=r[2]);const pos=D.months.filter(r=>r[2]>0).length;
- view.innerHTML=`<div class="top"><div><h1>${pos} of ${D.months.length} months ended higher</h1><p class="sub">Back-tested returns up to ${fd(T[N-1])}. Costs and tax are not deducted.</p></div></div>
+ view.innerHTML=`<div class="top"><div><h1>${pos} of ${D.months.length} months ended higher</h1><p class="sub">Back-tested returns up to ${fd(T[N-1])}. After tax on gains. Costs are not deducted.</p></div></div>
  <div class="panel"><h2>Every month of the portfolio</h2><div class="scroll" style="margin-top:8px"><table class="heat"><tr><th></th>${M.map(m=>`<th>${m}</th>`).join("")}<th>Year</th></tr>${ys.map(y=>`<tr><th>${y}</th>${M.map((_,i)=>{const v=mm[y+"-"+(i+1)];return v==null?"<td></td>":`<td style="background:${col(v)}">${(v*100).toFixed(1).replace("-","−")}</td>`}).join("")}<td class="y">${pc(yr[y][1],1)}</td></tr>`).join("")}</table></div><p class="sub" style="font-size:14px">All figures in %, from weekly values. Green = gain, red = loss.</p></div>
  <div class="panel" style="margin-top:16px"><h2>Year by year against Nifty 500</h2>${key([OURS,MKT])}<div class="chart" id="yc"></div></div>
  <div class="grid g11"><div class="panel"><h2>Returns to date</h2><p class="sub">Longer than 1 year = per year</p><table><tr><th>Period</th><th>Portfolio</th><th>Nifty 500</th></tr>${D.trailing.map(r=>`<tr><td>${r[0]}</td><td><b>${pc(r[1],1)}</b></td><td>${pc(r[2],1)}</td></tr>`).join("")}</table></div>

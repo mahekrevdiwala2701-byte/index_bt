@@ -16,6 +16,7 @@ import streamlit as st
 import mf_portfolio as mfp
 import mf_rank
 import mf_zone
+import tax
 from common import BUY_RULES, CHANNEL_WIDTH, GOLD_SHEET_ID, MA_PERIOD, RSI_PERIOD
 from dashboard import INDICES, POINTS, RATIOS, TIE_ORDER, WEIGHT_SCHEMES, changed_signals, label, scores, signals_for
 from portfolio import TRI_FILE, build_targets, inr, rebalance_bars
@@ -96,8 +97,8 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     # trades with price and units
     t = trades.copy()
     t["Price / NAV"] = [px.get(i, s)[b] for i, s, b in zip(t["Index"], t["Scheme"], t["_bar"])]
-    buy = t["Action"].str.startswith("BUY")
-    t["Units"] = np.where(buy, 1 - cost, -1) * t["Amount"] / t["Price / NAV"]
+    paid_in = np.where(t["Scheme"].eq(mfp.CASH), 1.0, 1 - cost)           # moving waiting cash costs nothing
+    t["Units"] = np.where(mfp.money_in(t["Action"]), paid_in, -1) * t["Amount"] / t["Price / NAV"]
     t["Portfolio value"] = t["Date"].map(eq)
 
     # the same holdings, valued on every trading day
@@ -107,8 +108,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
     days = tri["Nifty"].loc[eq.index[0]:eq.index[-1]].index.union(eq.index)
     parts = []
     for (index, scheme), g in t.groupby(["Index", "Scheme"], sort=False):
-        s = (gold if index == "Gold" else tri[index] if scheme == mfp.INDEX_FUND[index]
-             else px.navs[mfp.CATEGORY[index]][scheme].dropna())
+        s = mfp.daily_price(px, index, scheme, tri, gold)
         units, paid, part, first_buy, state = 0.0, 0.0, 0, None, {}
         for r in g.sort_values("_bar", kind="stable").itertuples(index=False):
             change, price = r[g.columns.get_loc("Units")], r[g.columns.get_loc("Price / NAV")]
@@ -124,28 +124,30 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
         d = pd.DataFrame.from_dict(state, orient="index", columns=["Part %", "Units", "Average buy price", "Held since"])
         d = d.reindex(days, method="ffill")
         d["Price / NAV"] = s.reindex(days, method="ffill")
+        d["Tax if sold"] = mfp.replay(g, d["Price / NAV"].fillna(0.0), px.get(index, scheme), cost)["Tax if sold"]
         d = d[d["Units"] > 0]
         parts.append(d.assign(Index=index, Scheme=scheme).rename_axis("Date").reset_index())
     h = pd.concat(parts, ignore_index=True)
     h["Value"] = h["Units"] * h["Price / NAV"]
-    value = h.groupby("Date")["Value"].sum()
+    market = h.groupby("Date")["Value"].sum()
+    value = market - h.groupby("Date")["Tax if sold"].sum()     # after tax, as in mf_portfolio.run
     if (value.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
         raise ValueError("the daily holdings do not add up to the portfolio value")
-    h["Weight %"] = h["Value"] / h["Date"].map(value) * 100
+    h["Weight %"] = h["Value"] / h["Date"].map(market) * 100
     h["Return %"] = (h["Price / NAV"] / h["Average buy price"] - 1) * 100
     h["_o"] = h["Index"].map(INDICES.index)
     h = h.sort_values(["Date", "_o", "Value"], ascending=[True, True, False]).drop(columns="_o").reset_index(drop=True)
     h["Index"] = h["Index"].map(SHOWN)
-    h = h[["Date", "Index", "Scheme", "Part %", "Held since", "Units", "Average buy price", "Price / NAV", "Value", "Weight %", "Return %"]]
+    h = h[["Date", "Index", "Scheme", "Part %", "Held since", "Units", "Average buy price", "Price / NAV", "Value", "Tax if sold", "Weight %", "Return %"]]
 
-    daily = pd.DataFrame({"Portfolio value": value, "Day change %": value.pct_change() * 100,
+    daily = pd.DataFrame({"Portfolio value": value, "Before tax due": market, "Day change %": value.pct_change() * 100,
                           "Growth since start %": (value / amount - 1) * 100})
     daily["Below previous high %"] = (value / value.cummax() - 1) * 100
     for n in INDICES:
         s = gold if n == "Gold" else tri[n]
         daily[SHOWN[n] + ("" if n == "Gold" else " TRI")] = s.reindex(days, method="ffill")
     t["Index"] = t["Index"].map(SHOWN)
-    t = t[["Date", "Action", "Index", "Scheme", "Part %", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Return %", "Reason", "_bar"]]
+    t = t[["Date", "Action", "Index", "Scheme", "Part %", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Return %", "Gain", "Held for", "Tax", "Reason", "_bar"]]
     return {"weekly": weekly_table(prices, data, min(targets), lag, rank_w), "trades": t, "holdings": h,
             "daily": daily.rename_axis("Date").reset_index()}
 
@@ -181,8 +183,8 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
             ("15. Which fund is bought", f"Each fund gets its best edge of the last {mf_zone.LOOKBACK} months. Highest edge wins; ties go to the higher sigma-row total, then "
              f"IR-column total, then bigger AUM (today's AUM is used for every date). Funds with an edge above {mf_zone.MIN_EDGE:g} come first. "
              f"If there are too few, an edge above {mf_zone.MIN_EDGE_MORE:g} in {mf_zone.LOOKBACK_MORE} months is enough. "
-             "One fund never fills two parts. A part for which no other fund passes " + ("gets the next best fund." if mfp.NEXT_BEST else "holds the index.")
-             + " The trade's reason says which."),
+             "One fund never fills two parts. The index is never bought: when a signal buys a part and no other fund passes, the money waits as cash "
+             "without a return, is checked every month, and buys the first fund that passes."),
             ("16. How many funds", "The weight of an index is split into parts and every part is a different fund: "
              + "; ".join(f"{w}% = {' + '.join(f'{p}%' for p in mfp.parts_of(w / 100))}" for w in rank_w if w)
              + ". The best fund gets the first part, the second best the next one. Gold is always one GOLDBEES holding."),
@@ -190,11 +192,16 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
              "Money from the parts sold that day is shared between the new parts in proportion to their size."),
             ("18. Weight goes down", "Whole parts are sold until the parts of the new weight are left. If there is a choice between funds with "
              "the same part, the oldest goes first (FIFO); if they were bought on the same day, the one with the lower return goes. Exception: "
-             + ", ".join(f"{a}% → {b}%" for a, b in sorted(mfp.LOW_RETURN_FIRST)) + " always sells the one with the lower return since it was bought."),
-            ("19. How long a fund is held", f"At most {mfp.MAX_YEARS} years. If no signal has sold it by then, it is sold and the best new pick takes over its part. "
-             "It is bought again only if it still passes step 15 and no new fund does. Gold is not replaced."),
+             + ", ".join(f"{a}% → {b}%" for a, b in sorted(mfp.LOW_RETURN_FIRST)) + " always sells the one with the lower return since it was bought. "
+             "Waiting cash is used before any fund is sold."),
+            ("19. How long a fund is held", f"After {mfp.MAX_YEARS} year, if no signal has sold it by then, it is swapped for the best new fund that passes step 15. "
+             "Only that part moves; nothing else is rebalanced. If no new fund passes, the old one is held and "
+             "checked again every month until one does. Gold is not replaced."),
             ("20. Prices used for trades", "Fund NAV (regular plan, growth), GOLDBEES price or index TRI on the last trading day of the week. "
-             + (f"Cost {cost:.2%} on every rupee traded." if cost else "No costs, exit load or tax."))]
+             + (f"Cost {cost:.2%} on every rupee traded." if cost else "No costs or exit load.")),
+            ("21. Tax", f"{tax.TEXT}. It is paid on the day of the sale, and only the money left is invested again. Oldest units are sold first. "
+             "A loss pays no tax and does not lower the tax on other gains. The yearly tax-free amount, cess and surcharge are not counted. "
+             "Portfolio value = market value minus the tax due if everything is sold that day.")]
     return out
 
 
@@ -241,9 +248,9 @@ def to_excel(res: dict, look: date, amount: float, rules: list, basis: str, span
         wk, h, dv = res["weekly"], res["holdings"], res["daily"]
         t = res["trades"].drop(columns="_bar")
         sheet("Weekly signals", wk, {"What changed": 45})
-        sheet("Trades", t, {"Scheme": 38, "Reason": 110, "Index": 18}, {"Price / NAV": four, "Units": four, "Amount": big, "Portfolio value": big})
-        sheet("Daily holdings", h, {"Scheme": 38, "Index": 18}, {"Price / NAV": four, "Average buy price": four, "Units": four, "Value": big})
-        sheet("Daily value", dv, None, {"Portfolio value": big})
+        sheet("Trades", t, {"Scheme": 38, "Reason": 110, "Index": 18}, {"Price / NAV": four, "Units": four, "Amount": big, "Portfolio value": big, "Gain": big, "Tax": big})
+        sheet("Daily holdings", h, {"Scheme": 38, "Index": 18}, {"Price / NAV": four, "Average buy price": four, "Units": four, "Value": big, "Tax if sold": big})
+        sheet("Daily value", dv, None, {"Portfolio value": big, "Before tax due": big})
         rank = []
         back = {v: k for k, v in SHOWN.items()}
         for d, i in res["trades"].loc[res["trades"]["Action"].eq("BUY"), ["Date", "Index"]].drop_duplicates().itertuples(index=False):
@@ -323,17 +330,17 @@ def to_excel(res: dict, look: date, amount: float, rules: list, basis: str, span
         slots = max(8, int(h.groupby("Date").size().max()))
         for a in range(slots):
             for k, x in enumerate(cols):
-                f = {"Held since": day, "Units": four, "Average buy price": four, "Price / NAV": four, "Value": big}.get(x, num if k > 1 else txt)
+                f = {"Held since": day, "Units": four, "Average buy price": four, "Price / NAV": four, "Value": big, "Tax if sold": big}.get(x, num if k > 1 else txt)
                 top.write_formula(r + 2 + a, k, f"=IF({a}<$H$6,INDEX('Daily holdings'!${col(h, x)}$2:${col(h, x)}${nh},$H$5+{a}),\"\")", f)
         r += slots + 3
         top.write(r, 0, "4. Latest trades up to this date, newest first", title)
         cols = [c for c in t.columns if c not in ("Portfolio value", "Bought on")]
-        order = ["Date", "Scheme", "Action", "Index", "Part %", "Price / NAV", "Units", "Amount", "Return %", "Reason"]
+        order = ["Date", "Scheme", "Action", "Index", "Part %", "Price / NAV", "Units", "Amount", "Return %", "Tax", "Reason"]
         for k, x in enumerate(order):
             top.write(r + 1, k, x, head)
         for a in range(12):
             for k, x in enumerate(order):
-                f = {"Date": day, "Units": four, "Price / NAV": four, "Amount": big, "Return %": F(num_format="#,##0.00;-#,##0.00;")}.get(x, txt)
+                f = {"Date": day, "Units": four, "Price / NAV": four, "Amount": big, "Tax": big, "Return %": F(num_format="#,##0.00;-#,##0.00;")}.get(x, txt)
                 top.write_formula(r + 2 + a, k, f"=IF({a}<$H$7,INDEX(Trades!${col(t, x)}$2:${col(t, x)}${nt},$H$7-{a}),\"\")", f)
         top.freeze_panes(3, 0)
         top.activate()
@@ -381,7 +388,7 @@ def render(oldest_first: bool = True) -> None:
     day = pd.Timestamp(look)
     v = dv[dv["Date"] <= day].iloc[-1]
     w = wk[wk["Week (trade day)"] <= day].iloc[-1]
-    right.markdown(f"**{v['Date']:%d %b %Y}**: portfolio value **{inr(v['Portfolio value'])}** ({v['Growth since start %']:+.1f}% since start). "
+    right.markdown(f"**{v['Date']:%d %b %Y}**: portfolio value after tax **{inr(v['Portfolio value'])}** ({v['Growth since start %']:+.1f}% since start). "
                    f"Last weekly check: {w['Week (trade day)']:%d %b %Y}, using signals of {w['Signal week']:%d %b %Y}.")
     num, dcol = st.column_config.NumberColumn, st.column_config.DateColumn
 
@@ -404,7 +411,7 @@ def render(oldest_first: bool = True) -> None:
     st.subheader("3. What is held, with prices")
     st.dataframe(h[h["Date"] == v["Date"]].drop(columns="Date"), hide_index=True, width="stretch", column_config={
         "Held since": dcol(format="DD/MM/YYYY"), "Units": num(format="%.4f"), "Average buy price": num(format="%.4f"),
-        "Price / NAV": num(format="%.4f"), "Value": num("Value (₹)", format="%.0f"), "Weight %": num(format="%.1f"), "Return %": num(format="%.1f")})
+        "Price / NAV": num(format="%.4f"), "Value": num("Value (₹)", format="%.0f"), "Tax if sold": num("Tax if sold (₹)", format="%.0f"), "Weight %": num(format="%.1f"), "Return %": num(format="%.1f")})
 
     st.caption("Part % is the size the fund was bought for; Weight % is what it has grown or shrunk to. "
                + "; ".join(f"{w}% = {' + '.join(map(str, mfp.parts_of(w / 100)))}" for w in rank_w if w) + ". Gold is one holding.")
@@ -413,7 +420,7 @@ def render(oldest_first: bool = True) -> None:
     st.dataframe(t[t["Date"] <= day].drop(columns="_bar").iloc[::-1], hide_index=True, width="stretch", height=300, column_config={
         "Date": dcol(format="DD/MM/YYYY"), "Bought on": dcol(format="DD/MM/YYYY"), "Price / NAV": num(format="%.4f"),
         "Units": num(format="%.4f"), "Amount": num("Amount (₹)", format="%.0f"), "Portfolio value": num(format="%.0f"),
-        "Return %": num(format="%.1f")})
+        "Return %": num(format="%.1f"), "Gain": num("Gain (₹)", format="%.0f"), "Tax": num("Tax (₹)", format="%.0f")})
 
     st.subheader(f"5. Fund scores on {w['Week (trade day)']:%d %b %Y}")
     span = (start, end)

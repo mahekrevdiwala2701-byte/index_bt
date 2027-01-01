@@ -15,9 +15,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import tax
 from common import GOLD_GID, LARGECAP_GID, MIDCAP_GID, SMALLCAP_GID, load_index
 from dashboard_copy import (INDICES, RANK_WEIGHTS, RATIOS, SIGNAL_COLS, build_signal_data,
                        colour, rank_weights, scores, signal_colour, signals_for, weights)
+from portfolio import backtest, tri_curve           # same calculation, with tax
 
 ASSET_GIDS = {"Nifty": LARGECAP_GID, "Midcap": MIDCAP_GID,
               "Smallcap": SMALLCAP_GID, "Gold": GOLD_GID}
@@ -146,48 +148,6 @@ def build_targets(data: dict, prices: pd.DataFrame, bars: list, lag: int):
     return targets, pd.DataFrame(rows)
 
 
-def backtest(prices: pd.DataFrame, targets: dict, cost: float, initial: float):
-    """Buy the target weights on each rebalance bar, hold in between.
-    cost = fraction of every rupee bought or sold. Returns (equity curve, trade log)."""
-    px = prices[INDICES].to_numpy(dtype=float)
-    first = min(targets)
-    units = np.zeros(len(INDICES))
-    value = float(initial)
-    held = False
-    equity, log = [], {}
-    for i in range(first, len(prices)):
-        if held:
-            value = float((units * px[i]).sum())
-        if i in targets:
-            w = np.array([targets[i][n] for n in INDICES], dtype=float)
-            current = units * px[i]
-            traded = float(np.abs(value * w - current).sum())
-            fee = traded * cost
-            before = value
-            value -= fee
-            units = value * w / px[i]
-            held = True
-            log[i] = {"Traded % of portfolio": traded / before * 100,
-                      "Cost": fee, "Value after": value}
-        equity.append(value)
-    index = pd.DatetimeIndex(prices["Date"].iloc[first:])
-    return pd.Series(equity, index=index), pd.DataFrame.from_dict(log, orient="index")
-
-
-def tri_curve(prices: pd.DataFrame, tri: pd.Series, first: int, cost: float, initial: float):
-    """Buy Nifty TRI on bar `first` (same day as the portfolio's first purchase) and hold.
-    TRI weeks are matched to the portfolio's weekly bars; a missing TRI week uses the last
-    known value. Same entry cost as the other buy & hold curves. None if TRI has no data."""
-    weeks = prices["Date"].dt.to_period("W")
-    px = tri.reindex(weeks).ffill().to_numpy(dtype=float)[first:]
-    if len(px) == 0 or np.isnan(px[0]):
-        return None
-    px = pd.Series(px).ffill().to_numpy()
-    value0 = initial * (1 - cost)
-    equity = value0 * px / px[0]
-    return pd.Series(equity, index=pd.DatetimeIndex(prices["Date"].iloc[first:]))
-
-
 # ---------------------------------------------------------------- numbers
 
 def metrics(eq: pd.Series, initial: float, rf: float) -> dict:
@@ -224,9 +184,11 @@ def yearly_returns(curves: dict, initial: float) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- charts
 
-def curve_chart(curves: dict, names: list, title: str, log: bool = False, money: bool = True):
-    long = pd.concat([curves[n].rename("Value").rename_axis("Date").reset_index().assign(Strategy=n)
-                      for n in names])
+def curve_chart(curves: dict, names: list, title: str, log: bool = False, money: bool = True,
+                show_tax: bool = False):
+    """show_tax: a dashed line with the total tax of the portfolio, and the tax of every line on hover."""
+    long = pd.concat([curves[n].rename("Value").rename_axis("Date").reset_index().assign(
+        Strategy=n, Tax=tax.total_tax(curves[n]).to_numpy() if show_tax else float("nan")) for n in names])
     colour_scale = alt.Scale(domain=names, range=[strategy_colour(n) for n in names])
     fmt = ",.0f" if money else ".1f"
     chart = alt.Chart(long).mark_line().encode(
@@ -237,8 +199,14 @@ def curve_chart(curves: dict, names: list, title: str, log: bool = False, money:
                         legend=alt.Legend(orient="top")),
         strokeWidth=alt.condition(alt.datum.Strategy == "Portfolio", alt.value(3), alt.value(1.5)),
         tooltip=[alt.Tooltip("Date:T", format="%d/%m/%Y"), "Strategy:N",
-                 alt.Tooltip("Value:Q", title=title, format=fmt)],
+                 alt.Tooltip("Value:Q", title=title, format=fmt),
+                 *([alt.Tooltip("Tax:Q", title="Total tax so far (₹)", format=fmt)] if show_tax else [])],
     )
+    if show_tax:
+        dashed = long[(long["Strategy"] == "Portfolio") & ((long["Tax"] > 0) | (not log))]      # a log scale has no 0
+        chart += alt.Chart(dashed).mark_line(strokeWidth=2, strokeDash=[5, 4], color=strategy_colour("Portfolio")).encode(
+            x="Date:T", y="Tax:Q", tooltip=[alt.Tooltip("Date:T", format="%d/%m/%Y"),
+                                            alt.Tooltip("Tax:Q", title="Total tax so far (₹)", format=fmt)])
     st.altair_chart(chart.properties(height=380).interactive(), use_container_width=True)
 
 
@@ -372,12 +340,15 @@ def render(oldest_first: bool = True) -> None:
     m5.metric("Sharpe", f"{me['Sharpe']:.2f}", f"{me['Sharpe'] - ref['Sharpe']:+.2f} vs {ref_label}")
     st.caption(f"{begin:%d/%m/%Y} to {port.index[-1]:%d/%m/%Y} ({me['Years']:.1f} years), "
                f"{freq.lower()} rebalancing, {len(trades)} rebalances, "
-               f"cost paid {inr(trades['Cost'].sum())}.")
+               f"cost paid {inr(trades['Cost'].sum())}, tax paid {inr(trades['Tax'].sum())}. {tax.TEXT}. Every line shows "
+               "what is left after tax if all of it is sold on that day.")
 
     # ---- growth and drawdown
     names = ["Portfolio"] + [b for b in BENCHMARKS if b in shown and b in curves]
     st.subheader("Growth of your money")
-    curve_chart(curves, names, "Value (₹)", log=log_scale)
+    curve_chart(curves, names, "Value (₹)", log=log_scale, show_tax=True)
+    st.caption("Dashed line = total tax of the portfolio so far: paid on past sales, plus due if everything is sold that day. "
+               "It is already taken off the value lines. Point at the graph to see the tax of every line.")
     st.subheader("Drawdown")
     dd = {n: drawdown(curves[n], amount) for n in names}
     curve_chart(dd, names, "Drawdown %", money=False)
@@ -435,9 +406,9 @@ def render(oldest_first: bool = True) -> None:
     # ---- every rebalance
     st.subheader("Every rebalance")
     log = table.merge(trades, left_on="_bar", right_index=True).drop(columns="_bar")
-    log["Cost"] = log["Cost"].map(inr)
+    log["Cost"], log["Tax"] = log["Cost"].map(inr), log["Tax"].map(inr)
     log["Value after"] = log["Value after"].map(inr)
-    log = log.rename(columns={"Cost": "Cost (₹)", "Value after": "Portfolio value (₹)"})
+    log = log.rename(columns={"Cost": "Cost (₹)", "Tax": "Tax (₹)", "Value after": "Portfolio value (₹)"})
     log = log.sort_values("Trade date", ascending=oldest_first)
     st.dataframe(
         log.style.map(signal_colour, subset=SIGNAL_COLS), hide_index=True,
@@ -456,7 +427,7 @@ def render(oldest_first: bool = True) -> None:
             "the buy / sell thresholds were chosen by looking at this same data. This flatters "
             "the backtest. Live results will usually be worse.\n"
             "- **Prices are index levels.** Nifty 100, Midcap 100 and Smallcap 100 exclude "
-            "dividends. GOLDBEES is a traded ETF price. Taxes, slippage and the ETF's expense "
+            "dividends. GOLDBEES is a traded ETF price. Slippage and the ETF's expense "
             "ratio beyond what the price already shows are not counted.\n"
             "- **Nifty 500 TRI includes dividends, the portfolio's equity assets do not.** So "
             "the TRI benchmark has a built-in head start of roughly the dividend yield per year. "

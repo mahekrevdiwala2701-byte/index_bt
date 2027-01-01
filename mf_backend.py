@@ -10,19 +10,18 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
 
 import mf_portfolio as mfp
 import mf_rank
 import mf_zone
 import tax
-from common import BUY_RULES, CHANNEL_WIDTH, GOLD_SHEET_ID, MA_PERIOD, RSI_PERIOD
+from common import BUY_RULES, CHANNEL_WIDTH, MA_PERIOD, RSI_PERIOD
 from dashboard import INDICES, POINTS, RATIOS, TIE_ORDER, WEIGHT_SCHEMES, changed_signals, label, scores, signals_for
 from portfolio import TRI_FILE, build_targets, inr, rebalance_bars
 
-GOLD_DAILY_GID = 0          # daily GOLDBEES tab in the gold Google Sheet
 SHOWN = {"Nifty": "Nifty 100", "Midcap": "Midcap 100", "Smallcap": "Smallcap 100", "Gold": "Gold (GOLDBEES)"}
+RESTING = "Between sale and buy"
 # what is shown for each of the 6 ratios, in this order
 PARTS = ["First price", "Second price", "Ratio", "RSI", "Regression line", "Lower channel", "Upper channel",
          "Ratio − lower", "Upper − ratio", "Signal this week", "Signal held", "Vote for first"]
@@ -30,24 +29,7 @@ PARTS = ["First price", "Second price", "Ratio", "RSI", "Regression line", "Lowe
 
 # ---------------------------------------------------------------- calculation
 
-def daily_gold(weekly: pd.Series) -> pd.Series:
-    """Daily gold price. If the daily tab cannot be read, the weekly price is used."""
-    try:
-        r = requests.get(f"https://docs.google.com/spreadsheets/d/{GOLD_SHEET_ID}/export",
-                         params={"format": "csv", "gid": GOLD_DAILY_GID}, timeout=30)
-        r.raise_for_status()
-        d = pd.read_csv(io.StringIO(r.content.decode("utf-8")), header=None, names=range(26), dtype=str)[[0, 1]]
-        s = pd.Series(pd.to_numeric(d[1].str.replace(",", "", regex=False), errors="coerce").to_numpy(),
-                      index=pd.to_datetime(d[0], format="mixed", errors="coerce").dt.normalize())
-        s = s[s.index.notna() & s.notna()]
-        s = s[~s.index.duplicated(keep="last")].sort_index()
-        both = pd.concat([weekly, s], axis=1, join="inner")
-        if len(both) < 0.9 * len(weekly) or ((both.iloc[:, 0] / both.iloc[:, 1] - 1).abs() > 0.01).any():
-            raise ValueError("daily and weekly gold prices do not agree")
-        return pd.concat([s[~s.index.isin(weekly.index)], weekly]).sort_index()
-    except Exception:                                            # noqa: BLE001
-        logging.exception("MF Backend: daily gold not available, weekly prices used")
-        return weekly
+daily_gold = mfp.daily_gold
 
 
 def weekly_table(prices: pd.DataFrame, data: dict, first: int, lag: int, rank_w: tuple) -> pd.DataFrame:
@@ -96,11 +78,10 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
 
     # trades with price and units
     t = trades.copy()
-    t["Price / NAV"] = [px.get(i, s)[b] for i, s, b in zip(t["Index"], t["Scheme"], t["_bar"])]
+    t["Price / NAV"] = t["_price"]
     paid_in = np.where(t["Scheme"].eq(mfp.CASH), 1.0, 1 - cost)           # moving waiting cash costs nothing
     t["Units"] = np.where(mfp.money_in(t["Action"]), paid_in, -1) * t["Amount"] / t["Price / NAV"]
-    t.loc[t["Action"].eq(mfp.KEEP), "Units"] = 0.0                         # the old scheme is held: nothing is bought or sold
-    t["Portfolio value"] = t["Date"].map(eq)
+    t.loc[t["Action"].isin([mfp.KEEP, mfp.CANCEL]), "Units"] = 0.0                         # the old scheme is held: nothing is bought or sold
 
     # the same holdings, valued on every trading day
     tri = {n: pd.read_csv(TRI_FILE.parent / f, parse_dates=["Date"]).dropna().drop_duplicates("Date", keep="last")
@@ -125,20 +106,28 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
         d = pd.DataFrame.from_dict(state, orient="index", columns=["Part %", "Units", "Average buy price", "Held since"])
         d = d.reindex(days, method="ffill")
         d["Price / NAV"] = s.reindex(days, method="ffill")
-        d["Tax if sold"] = mfp.replay(g, d["Price / NAV"].fillna(0.0), px.get(index, scheme), cost)["Tax if sold"]
+        d["Tax if sold"] = mfp.replay(g, d["Price / NAV"].fillna(0.0), cost)["Tax if sold"]
         d = d[d["Units"] > 0]
         parts.append(d.assign(Index=index, Scheme=scheme).rename_axis("Date").reset_index())
+    rest = mfp.resting_money(trades, cost, days)                # sold, and not bought again until trading day WAIT_DAYS
+    rest = rest[rest > 0]
+    if len(rest):
+        sales = pd.DatetimeIndex(t.loc[t["Action"].str.startswith("SELL"), "Date"].unique())
+        parts.append(pd.DataFrame({"Date": rest.index, "Index": RESTING, "Scheme": f"Money from a sale, bought on trading day {mfp.WAIT_DAYS}",
+                                   "Held since": sales[sales.searchsorted(rest.index, side="right") - 1],
+                                   "Units": rest.to_numpy(), "Average buy price": 1.0, "Price / NAV": 1.0, "Tax if sold": 0.0}))
     h = pd.concat(parts, ignore_index=True)
     h["Value"] = h["Units"] * h["Price / NAV"]
     market = h.groupby("Date")["Value"].sum()
     value = market - h.groupby("Date")["Tax if sold"].sum()     # after tax, as in mf_portfolio.run
     if (value.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
         raise ValueError("the daily holdings do not add up to the portfolio value")
+    t["Portfolio value"] = value.reindex(t["Date"], method="ffill").to_numpy()
     h["Weight %"] = h["Value"] / h["Date"].map(market) * 100
     h["Return %"] = (h["Price / NAV"] / h["Average buy price"] - 1) * 100
-    h["_o"] = h["Index"].map(INDICES.index)
+    h["_o"] = h["Index"].map({n: k for k, n in enumerate([*INDICES, RESTING])})
     h = h.sort_values(["Date", "_o", "Value"], ascending=[True, True, False]).drop(columns="_o").reset_index(drop=True)
-    h["Index"] = h["Index"].map(SHOWN)
+    h["Index"] = h["Index"].map(SHOWN | {RESTING: RESTING})
     h = h[["Date", "Index", "Scheme", "Part %", "Held since", "Units", "Average buy price", "Price / NAV", "Value", "Tax if sold", "Weight %", "Return %"]]
 
     daily = pd.DataFrame({"Portfolio value": value, "Before tax due": market, "Day change %": value.pct_change() * 100,
@@ -148,7 +137,7 @@ def compute(start: date, end: date, amount: float, rank_w: tuple, cost: float, l
         s = gold if n == "Gold" else tri[n]
         daily[SHOWN[n] + ("" if n == "Gold" else " TRI")] = s.reindex(days, method="ffill")
     t["Index"] = t["Index"].map(SHOWN)
-    t = t[["Date", "Action", "Index", "Scheme", "Part %", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Return %", "Gain", "Held for", "Tax", "Reason", "_bar"]]
+    t = t[["Date", "Action", "Index", "Scheme", "Part %", "Price / NAV", "Units", "Amount", "Portfolio value", "Bought on", "Decided on", "Return %", "Gain", "Held for", "Tax", "Reason", "_bar"]]
     return {"weekly": weekly_table(prices, data, min(targets), lag, rank_w), "trades": t, "holdings": h,
             "daily": daily.rename_axis("Date").reset_index()}
 
@@ -199,8 +188,11 @@ def rules_text(rank_w: tuple, lag: int, basis: str, cost: float) -> list:
             ("19. How long a fund is held", f"After {mfp.MAX_YEARS} year, if no signal has sold it by then, it is swapped for the best new fund that passes step 15. "
              "Only that part moves; nothing else is rebalanced. If no new fund passes, the old one is held and "
              "checked again every month until one does. Gold is not replaced."),
-            ("20. Prices used for trades", "Fund NAV (regular plan, growth), GOLDBEES price or index TRI on the last trading day of the week. "
+            ("20. Prices used for trades", "Fund NAV (regular plan, growth), GOLDBEES price or index TRI on the day of the trade. Sales are on the last trading day of the week. "
              + (f"Cost {cost:.2%} on every rupee traded." if cost else "No costs or exit load.")),
+            ("20a. Gap between sale and buy", f"The money of every sale rests for {mfp.WAIT_DAYS} trading days: the sale is day 0 and the buy is on trading day {mfp.WAIT_DAYS}, "
+             "at the NAV of that day. The new fund is chosen on the day of the sale (column 'Decided on'). The resting money earns nothing. "
+             "The first buy does not wait. If the signal changes before the buy, the plan is dropped (CANCEL BUY) and the money follows the new signal."),
             ("21. Tax", f"{tax.TEXT}. It is paid on the day of the sale, and only the money left is invested again. Oldest units are sold first. "
              "A loss pays no tax and does not lower the tax on other gains. The yearly tax-free amount, cess and surcharge are not counted. "
              "Portfolio value = market value minus the tax due if everything is sold that day.")]
@@ -255,11 +247,11 @@ def to_excel(res: dict, look: date, amount: float, rules: list, basis: str, span
         sheet("Daily value", dv, None, {"Portfolio value": big, "Before tax due": big})
         rank = []
         back = {v: k for k, v in SHOWN.items()}
-        for d, i in res["trades"].loc[res["trades"]["Action"].eq("BUY"), ["Date", "Index"]].drop_duplicates().itertuples(index=False):
+        for d, i in res["trades"].loc[res["trades"]["Action"].eq("BUY"), ["Decided on", "Index"]].drop_duplicates().itertuples(index=False):
             if back[i] in mfp.CATEGORY:
                 q = mf_zone.rank_schemes(mfp.CATEGORY[back[i]], d, basis, span).copy()
-                q.insert(0, "Category", mfp.CATEGORY[back[i]]), q.insert(0, "Buy date", d)
-                got = t[t["Date"].eq(d) & t["Action"].eq("BUY") & t["Index"].eq(i) & ~t["Scheme"].isin(mfp.INDEX_FUND.values())]
+                q.insert(0, "Category", mfp.CATEGORY[back[i]]), q.insert(0, "Picked on", d)
+                got = t[t["Decided on"].eq(d) & t["Action"].eq("BUY") & t["Index"].eq(i) & ~t["Scheme"].isin(mfp.INDEX_FUND.values())]
                 q.insert(3, "Bought", np.where(q["Scheme"].isin(got["Scheme"]), "Yes", ""))
                 q.insert(4, "Part %", q["Scheme"].map(got.groupby("Scheme")["Part %"].sum()))
                 rank.append(q)
@@ -420,7 +412,7 @@ def render(oldest_first: bool = True) -> None:
 
     st.subheader("4. Trades up to this date")
     st.dataframe(t[t["Date"] <= day].drop(columns="_bar").iloc[::-1], hide_index=True, width="stretch", height=300, column_config={
-        "Date": dcol(format="DD/MM/YYYY"), "Bought on": dcol(format="DD/MM/YYYY"), "Price / NAV": num(format="%.4f"),
+        "Date": dcol(format="DD/MM/YYYY"), "Bought on": dcol(format="DD/MM/YYYY"), "Decided on": dcol(format="DD/MM/YYYY"), "Price / NAV": num(format="%.4f"),
         "Units": num(format="%.4f"), "Amount": num("Amount (₹)", format="%.0f"), "Portfolio value": num(format="%.0f"),
         "Return %": num(format="%.1f"), "Gain": num("Gain (₹)", format="%.0f"), "Tax": num("Tax (₹)", format="%.0f")})
 

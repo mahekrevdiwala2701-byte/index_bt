@@ -60,8 +60,9 @@ KNOWN = "Only what was known on that day"
 # ---------------------------------------------------------------- data
 
 def data_stamp() -> tuple:
-    """Changes when p2.py writes new files, so cached results are rebuilt."""
-    return tuple(p.stat().st_mtime for p in (mf_rank.SUMMARY, AUM_FILE) if p.exists())
+    """Changes when p2.py writes new files or when any code file here is changed, so cached results are rebuilt."""
+    code = sorted(Path(__file__).resolve().parent.glob("*.py"))
+    return tuple(p.stat().st_mtime for p in (mf_rank.SUMMARY, AUM_FILE, *code) if p.exists())
 
 
 def plain_name(name: str) -> str:

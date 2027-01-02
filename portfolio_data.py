@@ -203,7 +203,9 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
         if len(backend["trades"]) != len(trades) or (daily.reindex(eq.index) / eq - 1).abs().max() > 1e-6:
             raise ValueError("the result is not the same as in the MF Backend tab")
         eq = daily.reindex(eq.index)
-    index_eq = mfp.run(px, targets, mfp.index_picker, COST, AMOUNT, split=False)[0]
+    index_eq, index_trades, _ = mfp.run(px, targets, mfp.index_picker, COST, AMOUNT, split=False)
+    index_daily = mfp.daily_value(px, index_trades, index_eq, {n: daily_tri(n) for n in mfp.INDEX_TRI},
+                                  mf_backend.daily_gold(prices.set_index("Date")["Gold"].astype(float)), COST)["After tax"]
     tri, error = load_tri()
     bench = None if tri is None else tri_curve(prices, tri, min(targets), COST, AMOUNT)
     curves = {FUND: eq, INDEX: index_eq, BENCH: bench}
@@ -219,5 +221,5 @@ def calculate(start: date, end: date, rank_w: tuple, stamp: tuple) -> dict:
     double = {OURS: index_eq, **{n: daily_tri(i).loc[first:last] for n, i in TRI_LINES.items()},
               "Gold": prices.set_index("Date")["Gold"].astype(float).loc[first:last]}
     # "made" is different for every new calculation: app.py uses it to know when its page must be rebuilt
-    return {"made": time.time(), "prices": prices, "daily": daily, "curves": curves, "gross": gross, "held": held, "trades": trades,
+    return {"made": time.time(), "prices": prices, "daily": daily, "index_daily": index_daily, "curves": curves, "gross": gross, "held": held, "trades": trades,
             "ratios": ratios(curves), "doubling": doubling_by_year(double)}
